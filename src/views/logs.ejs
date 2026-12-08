@@ -1,0 +1,74 @@
+<%- include('partials/header') %>
+
+<div class="page-header">
+  <div>
+    <h1 class="page-title">Nhật ký thực thi & Audit Logs</h1>
+    <p class="subtitle">Theo dõi webhook, bật/tắt bot, cập nhật code và lỗi VM Sandbox</p>
+  </div>
+  <a href="/" class="btn">← Dashboard</a>
+</div>
+
+<form method="GET" action="/logs" class="card flex-row">
+  <select name="bot_id" style="max-width:240px;">
+    <option value="">-- Tất cả Bot --</option>
+    <% bots.forEach(b => { %>
+      <option value="<%= b.id %>" <%= String(filters.bot_id) === String(b.id) ? 'selected' : '' %>><%= b.name %> (<%= b.slug %>)</option>
+    <% }) %>
+  </select>
+  <select name="status" style="max-width:180px;">
+    <option value="">-- Tất cả trạng thái --</option>
+    <option value="success" <%= filters.status === 'success' ? 'selected' : '' %>>success</option>
+    <option value="error" <%= filters.status === 'error' ? 'selected' : '' %>>error</option>
+    <option value="ignored" <%= filters.status === 'ignored' ? 'selected' : '' %>>ignored</option>
+    <option value="info" <%= filters.status === 'info' ? 'selected' : '' %>>info</option>
+  </select>
+  <button type="submit" class="btn btn-primary">Lọc</button>
+  <a href="/logs" class="btn">Xóa lọc</a>
+</form>
+
+<div class="card">
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>ID</th>
+          <th>Thời gian</th>
+          <th>Slug</th>
+          <th>Loại</th>
+          <th>Trạng thái</th>
+          <th>Thời lượng</th>
+          <th>Lỗi / Console</th>
+          <th>Payload</th>
+        </tr>
+      </thead>
+      <tbody>
+        <% if (logs.length === 0) { %>
+          <tr><td colspan="8" class="muted">Không có log nào phù hợp.</td></tr>
+        <% } %>
+        <% logs.forEach(log => { %>
+          <tr>
+            <td class="mono muted">#<%= log.id %></td>
+            <td class="mono muted"><%= new Date(log.created_at).toLocaleString('vi-VN') %></td>
+            <td class="mono"><%= log.bot_slug %></td>
+            <td><%= log.event_type %></td>
+            <td>
+              <span class="badge badge-<%= log.status === 'success' ? 'active' : (log.status === 'error' ? 'error' : (log.status === 'ignored' ? 'ignored' : 'info')) %>">
+                <%= log.status %>
+              </span>
+            </td>
+            <td class="mono"><%= log.duration_ms %>ms</td>
+            <td class="mono" style="max-width:260px;word-break:break-word;">
+              <% if (log.error_message) { %><div style="color:#f87171;"><%= log.error_message %></div><% } %>
+              <% if (log.console_output) { %><div><%= log.console_output %></div><% } %>
+            </td>
+            <td class="mono muted" style="max-width:300px;word-break:break-word;">
+              <%= log.response_payload ? JSON.stringify(log.response_payload) : (log.request_payload ? JSON.stringify(log.request_payload) : '-') %>
+            </td>
+          </tr>
+        <% }) %>
+      </tbody>
+    </table>
+  </div>
+</div>
+
+<%- include('partials/footer') %>

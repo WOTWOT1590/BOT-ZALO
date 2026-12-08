@@ -1,0 +1,176 @@
+<%- include('partials/header') %>
+
+<div class="page-header">
+  <div>
+    <h1 class="page-title"><%= bot.name %></h1>
+    <p class="subtitle">
+      <span class="badge badge-platform"><%= bot.platform %></span>
+      <% if (bot.is_active) { %>
+        <span class="badge badge-active">Đang bật</span>
+      <% } else { %>
+        <span class="badge badge-inactive">Đã tắt</span>
+      <% } %>
+    </p>
+  </div>
+  <div class="flex-row">
+    <form action="/bots/<%= bot.id %>/toggle" method="POST" class="inline-form">
+      <button type="submit" class="btn <%= bot.is_active ? '' : 'btn-success' %>">
+        <%= bot.is_active ? '⏸ Tắt Bot' : '▶ Bật Bot' %>
+      </button>
+    </form>
+    <form action="/bots/<%= bot.id %>/delete" method="POST" class="inline-form" data-confirm="Xóa vĩnh viễn bot này và toàn bộ log?">
+      <button type="submit" class="btn btn-danger">Xóa Bot</button>
+    </form>
+    <a href="/" class="btn">← Dashboard</a>
+  </div>
+</div>
+
+<% if (saved) { %>
+  <div class="alert alert-success">Đã lưu cấu hình & nạp code mới thành công (không cần restart server).</div>
+<% } %>
+
+<div class="card">
+  <div class="card-title">
+    <span>Webhook Endpoint</span>
+  </div>
+  <div class="flex-row">
+    <input id="webhook-url-input" type="text" readonly value="<%= webhookUrl %>" class="mono" style="flex:1;min-width:260px;" />
+    <button type="button" class="btn btn-primary" data-copy-target="webhook-url-input">Copy URL</button>
+  </div>
+</div>
+
+<div class="two-col">
+  <form action="/bots/<%= bot.id %>" method="POST" class="card">
+    <div class="card-title"><span>Cấu hình & Trình sửa Code trực tiếp</span></div>
+
+    <div class="form-grid">
+      <div class="form-group">
+        <label for="name">Tên Bot</label>
+        <input id="name" name="name" type="text" value="<%= bot.name %>" required />
+      </div>
+      <div class="form-group">
+        <label for="slug">Slug Endpoint</label>
+        <input id="slug" name="slug" type="text" value="<%= bot.slug %>" required />
+      </div>
+      <div class="form-group">
+        <label for="platform">Nền tảng</label>
+        <select id="platform" name="platform">
+          <% platforms.forEach(p => { %>
+            <option value="<%= p.id %>" <%= bot.platform === p.id ? 'selected' : '' %>><%= p.label %></option>
+          <% }) %>
+        </select>
+      </div>
+      <div class="form-group">
+        <label for="timeout_ms">VM Timeout (ms)</label>
+        <input id="timeout_ms" name="timeout_ms" type="number" min="200" max="10000" value="<%= bot.timeout_ms %>" />
+      </div>
+    </div>
+
+    <div class="form-grid">
+      <div class="form-group">
+        <label for="token">Token mới (Hiện tại: <span class="mono"><%= maskedToken %></span>)</label>
+        <input id="token" name="token" type="password" placeholder="Để trống nếu giữ nguyên token cũ" />
+        <label style="font-size:0.78rem;color:#9ca3af;display:flex;align-items:center;gap:6px;margin-top:4px;">
+          <input type="checkbox" name="clear_token" /> Xóa token hiện tại
+        </label>
+      </div>
+      <div class="form-group">
+        <label for="secret_token">Webhook Secret (tùy chọn)</label>
+        <input id="secret_token" name="secret_token" type="text" value="<%= bot.secret_token %>" />
+      </div>
+    </div>
+
+    <div class="form-group">
+      <label for="description">Mô tả</label>
+      <input id="description" name="description" type="text" value="<%= bot.description %>" />
+    </div>
+
+    <div class="form-group">
+      <label for="bot-code-editor">Code Handler (VM Sandbox)</label>
+      <textarea id="bot-code-editor" name="code" class="code-editor"><%= bot.code %></textarea>
+    </div>
+
+    <div class="form-group">
+      <label style="display:flex;align-items:center;gap:8px;cursor:pointer;">
+        <input type="checkbox" name="is_active" <%= bot.is_active ? 'checked' : '' %> />
+        <span>Đang kích hoạt</span>
+      </label>
+    </div>
+
+    <button type="submit" class="btn btn-primary">💾 Lưu & Áp dụng ngay</button>
+  </form>
+
+  <div>
+    <div class="card">
+      <div class="card-title"><span>🧪 Test Simulator (Dry-Run VM)</span></div>
+      <form id="simulator-form" data-bot-id="<%= bot.id %>">
+        <div class="form-group">
+          <label for="sim-sender">Sender ID giả lập</label>
+          <input id="sim-sender" type="text" value="zalo-user-888" />
+        </div>
+        <div class="form-group">
+          <label for="sim-text">Tin nhắn giả lập (VD: /gia, /mua KEY_PRO, /taokey)</label>
+          <input id="sim-text" type="text" value="/help" />
+        </div>
+        <button type="submit" class="btn btn-success" style="width:100%;">▶ Chạy thử Code trong Sandbox</button>
+      </form>
+      <pre id="sim-output" class="output-box">Nhấn "Chạy thử" để kiểm tra kết quả trả về và console.log.</pre>
+    </div>
+
+    <div class="card">
+      <div class="card-title"><span>Tài liệu API trong Sandbox</span></div>
+      <ul style="margin:0;padding-left:18px;font-size:0.84rem;color:#cbd5e1;">
+        <li><span class="mono">event.text</span>, <span class="mono">event.senderId</span>, <span class="mono">event.chatId</span>, <span class="mono">event.raw</span></li>
+        <li><span class="mono">reply(text, extra?)</span> — gửi phản hồi về nền tảng</li>
+        <li><span class="mono">await kv.get(k) / set(k, v) / del(k)</span> — lưu DB PostgreSQL theo từng bot</li>
+        <li><span class="mono">utils.randomKey(prefix, len)</span>, <span class="mono">utils.formatVND(n)</span></li>
+        <li><span class="mono">utils.buildVietQR({ bankId, accountNo, amount, addInfo })</span></li>
+        <li><span class="mono">await http.fetchJson(url, opts)</span> — gọi API ngoài (chặn SSRF nội bộ)</li>
+      </ul>
+    </div>
+  </div>
+</div>
+
+<div class="card">
+  <div class="card-title"><span>Log gần nhất của Bot này</span></div>
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>Thời gian</th>
+          <th>Loại</th>
+          <th>Trạng thái</th>
+          <th>Thời lượng</th>
+          <th>Console / Lỗi</th>
+          <th>Phản hồi</th>
+        </tr>
+      </thead>
+      <tbody>
+        <% if (logs.length === 0) { %>
+          <tr><td colspan="6" class="muted">Chưa có log nào.</td></tr>
+        <% } %>
+        <% logs.forEach(log => { %>
+          <tr>
+            <td class="mono muted"><%= new Date(log.created_at).toLocaleString('vi-VN') %></td>
+            <td><%= log.event_type %></td>
+            <td>
+              <span class="badge badge-<%= log.status === 'success' ? 'active' : (log.status === 'error' ? 'error' : (log.status === 'ignored' ? 'ignored' : 'info')) %>">
+                <%= log.status %>
+              </span>
+            </td>
+            <td class="mono"><%= log.duration_ms %>ms</td>
+            <td class="mono">
+              <% if (log.error_message) { %><span style="color:#f87171;"><%= log.error_message %></span><% } %>
+              <% if (log.console_output) { %><div><%= log.console_output %></div><% } %>
+            </td>
+            <td class="mono muted" style="max-width:320px;word-break:break-word;">
+              <%= log.response_payload ? JSON.stringify(log.response_payload) : '-' %>
+            </td>
+          </tr>
+        <% }) %>
+      </tbody>
+    </table>
+  </div>
+</div>
+
+<%- include('partials/footer') %>

@@ -1,0 +1,132 @@
+<%- include('partials/header') %>
+
+<div class="page-header">
+  <div>
+    <h1 class="page-title">Bảng điều khiển Multi-Bot</h1>
+    <p class="subtitle">Quản lý, bật/tắt tức thì và điều phối webhook cho Zalo Bot, Zalo OA & Telegram</p>
+  </div>
+  <a href="/bots/new" class="btn btn-primary">+ Tạo Bot Mới</a>
+</div>
+
+<div class="stats-grid">
+  <div class="stat-card">
+    <div class="stat-label">Tổng số Bot</div>
+    <div class="stat-value"><%= stats.total_bots %></div>
+  </div>
+  <div class="stat-card">
+    <div class="stat-label">Đang hoạt động</div>
+    <div class="stat-value" style="color:#34d399;"><%= stats.active_bots %></div>
+  </div>
+  <div class="stat-card">
+    <div class="stat-label">Sự kiện (24h)</div>
+    <div class="stat-value"><%= stats.logs_24h %></div>
+  </div>
+  <div class="stat-card">
+    <div class="stat-label">Lỗi (24h)</div>
+    <div class="stat-value" style="color:<%= stats.errors_24h > 0 ? '#f87171' : '#9ca3af' %>;"><%= stats.errors_24h %></div>
+  </div>
+</div>
+
+<div class="card">
+  <div class="card-title">
+    <span>Danh sách Bot</span>
+  </div>
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>Bot</th>
+          <th>Nền tảng</th>
+          <th>Webhook Endpoint</th>
+          <th>Token</th>
+          <th>Trạng thái</th>
+          <th>Thống kê</th>
+          <th>Hành động</th>
+        </tr>
+      </thead>
+      <tbody>
+        <% if (bots.length === 0) { %>
+          <tr><td colspan="7" class="muted">Chưa có bot nào. Hãy bấm "+ Tạo Bot Mới".</td></tr>
+        <% } %>
+        <% bots.forEach(bot => { %>
+          <tr>
+            <td>
+              <a href="/bots/<%= bot.id %>" style="font-weight:600;"><%= bot.name %></a>
+              <% if (bot.description) { %>
+                <div class="muted" style="font-size:0.8rem;"><%= bot.description %></div>
+              <% } %>
+            </td>
+            <td><span class="badge badge-platform"><%= bot.platform %></span></td>
+            <td class="mono">/webhook/<%= bot.slug %></td>
+            <td class="mono muted"><%= bot.maskedToken %></td>
+            <td>
+              <% if (bot.is_active) { %>
+                <span class="badge badge-active">Đang bật</span>
+              <% } else { %>
+                <span class="badge badge-inactive">Đã tắt</span>
+              <% } %>
+            </td>
+            <td>
+              <span><%= bot.total_hits %> hits</span>
+              <% if (bot.error_hits > 0) { %>
+                <span class="badge badge-error"><%= bot.error_hits %> lỗi</span>
+              <% } %>
+            </td>
+            <td>
+              <div class="flex-row">
+                <form action="/bots/<%= bot.id %>/toggle" method="POST" class="inline-form">
+                  <button type="submit" class="btn btn-sm <%= bot.is_active ? '' : 'btn-success' %>">
+                    <%= bot.is_active ? 'Tắt' : 'Bật' %>
+                  </button>
+                </form>
+                <a href="/bots/<%= bot.id %>" class="btn btn-sm btn-primary">Code & Test</a>
+              </div>
+            </td>
+          </tr>
+        <% }) %>
+      </tbody>
+    </table>
+  </div>
+</div>
+
+<div class="card">
+  <div class="card-title">
+    <span>Nhật ký gần đây</span>
+    <a href="/logs" class="btn btn-sm">Xem tất cả</a>
+  </div>
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>Thời gian</th>
+          <th>Bot Slug</th>
+          <th>Loại</th>
+          <th>Trạng thái</th>
+          <th>Thời gian chạy</th>
+          <th>Chi tiết</th>
+        </tr>
+      </thead>
+      <tbody>
+        <% if (recentLogs.length === 0) { %>
+          <tr><td colspan="6" class="muted">Chưa có log nào.</td></tr>
+        <% } %>
+        <% recentLogs.forEach(log => { %>
+          <tr>
+            <td class="mono muted"><%= new Date(log.created_at).toLocaleString('vi-VN') %></td>
+            <td class="mono"><%= log.bot_slug %></td>
+            <td><%= log.event_type %></td>
+            <td>
+              <span class="badge badge-<%= log.status === 'success' ? 'active' : (log.status === 'error' ? 'error' : (log.status === 'ignored' ? 'ignored' : 'info')) %>">
+                <%= log.status %>
+              </span>
+            </td>
+            <td class="mono"><%= log.duration_ms %>ms</td>
+            <td class="muted"><%= log.error_message || '-' %></td>
+          </tr>
+        <% }) %>
+      </tbody>
+    </table>
+  </div>
+</div>
+
+<%- include('partials/footer') %>

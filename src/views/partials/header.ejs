@@ -1,0 +1,24 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title><%= title %> - Zalo Bot Manager</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <header class="navbar">
+    <a href="/" class="brand">
+      <span>⚡</span>
+      <span>Zalo Bot Manager</span>
+    </a>
+    <nav class="nav-links">
+      <a href="/" class="nav-link <%= currentPath === '/' ? 'active' : '' %>">Bots</a>
+      <a href="/bots/new" class="nav-link <%= currentPath === '/bots/new' ? 'active' : '' %>">+ Tạo Bot</a>
+      <a href="/logs" class="nav-link <%= currentPath === '/logs' ? 'active' : '' %>">Logs</a>
+      <form action="/logout" method="POST" class="inline-form">
+        <button type="submit" class="btn btn-sm">Đăng xuất (<%= currentUser %>)</button>
+      </form>
+    </nav>
+  </header>
+  <main class="container">
