@@ -1,23 +1,16 @@
 {
-  "name": "zalo-bot-manager",
+  "name": "zalo-bot-nmt",
   "version": "1.0.0",
-  "description": "Multi-Bot Manager & Runner (Zalo Bot Manager) - Node.js + Express + PostgreSQL + VM Sandbox",
-  "main": "src/server.js",
+  "description": "Zalo Bot Platform control server with dynamic VM handler, secret_token verification, and env access",
+  "main": "server.js",
   "scripts": {
-    "start": "node src/server.js",
-    "dev": "node --watch src/server.js",
-    "test": "node --test tests/*.test.js"
-  },
-  "engines": {
-    "node": ">=20.0.0"
+    "start": "node server.js"
   },
   "dependencies": {
-    "connect-pg-simple": "^10.0.0",
-    "dotenv": "^16.4.7",
-    "ejs": "^3.1.10",
     "express": "^4.21.2",
-    "express-session": "^1.18.1",
-    "helmet": "^8.0.0",
     "pg": "^8.13.1"
+  },
+  "engines": {
+    "node": ">=18.17.0"
   }
 }
