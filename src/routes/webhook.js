@@ -38,9 +38,10 @@ router.post('/webhook/:slug', async (req, res) => {
       return res.status(404).json({ ok: false, error: 'Bot endpoint not found' });
     }
 
-    // Verify optional webhook secret token
+    // Verify optional webhook secret token (Zalo uses X-Bot-Api-Secret-Token)
     if (bot.secret_token) {
       const providedSecret =
+        req.get('x-bot-api-secret-token') ||
         req.get('x-bot-secret') ||
         req.get('x-telegram-bot-api-secret-token') ||
         req.query.secret ||

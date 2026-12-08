@@ -2,7 +2,7 @@ const express = require('express');
 const { query } = require('../db/pool');
 const { requireAuth } = require('../middleware/auth');
 const { encryptToken, decryptToken, maskToken } = require('../utils/crypto');
-const { normalizeEvent } = require('../services/platforms');
+const { normalizeEvent, registerPlatformWebhook } = require('../services/platforms');
 const { runBotInSandbox } = require('../services/sandbox');
 const { recordLog } = require('../services/logger');
 const config = require('../config/env');
@@ -216,6 +216,8 @@ router.get('/bots/:id', async (req, res, next) => {
       platforms: PLATFORMS,
       webhookUrl: `${getBaseUrl(req)}/webhook/${bot.slug}`,
       saved: req.query.saved === '1',
+      webhookMsg: req.query.webhook_msg || null,
+      webhookOk: req.query.webhook_ok === '1',
       error: null,
     });
   } catch (err) {
@@ -328,6 +330,46 @@ router.post('/bots/:id/toggle', async (req, res, next) => {
     return res.redirect(back);
   } catch (err) {
     return next(err);
+  }
+});
+
+/**
+ * Register Webhook with Zalo Bot Platform / Telegram
+ */
+router.post('/bots/:id/set-webhook', async (req, res, next) => {
+  try {
+    const id = parseInt(req.params.id, 10);
+    const { rows } = await query('SELECT * FROM bots WHERE id = $1', [id]);
+    const bot = rows[0];
+    if (!bot) return res.status(404).send('Bot not found');
+
+    const token = bot.token_encrypted ? decryptToken(bot.token_encrypted) : '';
+    const webhookUrl = `${getBaseUrl(req)}/webhook/${bot.slug}`;
+    const result = await registerPlatformWebhook({
+      platform: bot.platform,
+      token,
+      webhookUrl,
+      secretToken: bot.secret_token || '',
+    });
+
+    await recordLog({
+      botId: bot.id,
+      botSlug: bot.slug,
+      eventType: 'code_update',
+      status: result.ok ? 'success' : 'error',
+      responsePayload: result,
+      errorMessage: result.ok ? '' : JSON.stringify(result.data),
+    });
+
+    const msg = encodeURIComponent(
+      result.ok
+        ? `Đã đăng ký Webhook thành công tới ${webhookUrl}`
+        : `Lỗi setWebhook (${result.status}): ${JSON.stringify(result.data)}`
+    );
+    return res.redirect(`/bots/${id}?webhook_ok=${result.ok ? '1' : '0'}&webhook_msg=${msg}`);
+  } catch (err) {
+    const msg = encodeURIComponent(err.message);
+    return res.redirect(`/bots/${req.params.id}?webhook_ok=0&webhook_msg=${msg}`);
   }
 });
 

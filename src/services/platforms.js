@@ -1,7 +1,7 @@
 /**
  * Platform adapters for normalizing incoming webhook payloads and sending replies.
  * Supports:
- * - zalo      : Zalo Bot API (https://bot-api.zapps.me/bot<token>/sendMessage)
+ * - zalo      : Zalo Bot Platform (https://bot-api.zaloplatforms.com/bot<token>/sendMessage)
  * - zalo_oa   : Zalo OA v3 API (https://openapi.zalo.me/v3.0/oa/message/cs)
  * - telegram  : Telegram Bot API (https://api.telegram.org/bot<token>/sendMessage)
  * - webhook   : Generic JSON webhook (returns replies directly in HTTP response)
@@ -101,7 +101,7 @@ async function dispatchReplies({ platform, token, event, replies, dryRun = false
   for (const item of replies) {
     try {
       if (platform === 'zalo') {
-        const url = `https://bot-api.zapps.me/bot${encodeURIComponent(token)}/sendMessage`;
+        const url = `https://bot-api.zaloplatforms.com/bot${encodeURIComponent(token)}/sendMessage`;
         const body = {
           chat_id: item.extra?.chat_id || event.chatId || event.senderId,
           text: item.text,
@@ -114,7 +114,7 @@ async function dispatchReplies({ platform, token, event, replies, dryRun = false
           signal: AbortSignal.timeout(5000),
         });
         const data = await resp.json().catch(() => ({ status: resp.status }));
-        results.push({ ok: resp.ok, status: resp.status, data });
+        results.push({ ok: resp.ok && data.ok !== false, status: resp.status, data });
       } else if (platform === 'zalo_oa') {
         const url = 'https://openapi.zalo.me/v3.0/oa/message/cs';
         const body = {
@@ -159,7 +159,39 @@ async function dispatchReplies({ platform, token, event, replies, dryRun = false
   };
 }
 
+async function registerPlatformWebhook({ platform, token, webhookUrl, secretToken = '' }) {
+  if (!token) throw new Error('Bot token chưa được cấu hình');
+  if (platform === 'zalo') {
+    const apiUrl = `https://bot-api.zaloplatforms.com/bot${encodeURIComponent(token)}/setWebhook`;
+    const body = { url: webhookUrl };
+    if (secretToken) body.secret_token = secretToken;
+    const resp = await fetch(apiUrl, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(8000),
+    });
+    const data = await resp.json().catch(() => ({ status: resp.status }));
+    return { ok: resp.ok && data.ok !== false, status: resp.status, data };
+  }
+  if (platform === 'telegram') {
+    const apiUrl = `https://api.telegram.org/bot${encodeURIComponent(token)}/setWebhook`;
+    const body = { url: webhookUrl };
+    if (secretToken) body.secret_token = secretToken;
+    const resp = await fetch(apiUrl, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(8000),
+    });
+    const data = await resp.json().catch(() => ({ status: resp.status }));
+    return { ok: resp.ok && data.ok !== false, status: resp.status, data };
+  }
+  throw new Error(`Nền tảng ${platform} không hỗ trợ setWebhook tự động.`);
+}
+
 module.exports = {
   normalizeEvent,
   dispatchReplies,
+  registerPlatformWebhook,
 };

@@ -28,15 +28,24 @@
 <% if (saved) { %>
   <div class="alert alert-success">Đã lưu cấu hình & nạp code mới thành công (không cần restart server).</div>
 <% } %>
+<% if (webhookMsg) { %>
+  <div class="alert <%= webhookOk ? 'alert-success' : 'alert-error' %>"><%= webhookMsg %></div>
+<% } %>
 
 <div class="card">
   <div class="card-title">
-    <span>Webhook Endpoint</span>
+    <span>Webhook Endpoint (HTTPS)</span>
   </div>
   <div class="flex-row">
     <input id="webhook-url-input" type="text" readonly value="<%= webhookUrl %>" class="mono" style="flex:1;min-width:260px;" />
     <button type="button" class="btn btn-primary" data-copy-target="webhook-url-input">Copy URL</button>
+    <% if (bot.platform === 'zalo' || bot.platform === 'telegram') { %>
+      <form action="/bots/<%= bot.id %>/set-webhook" method="POST" class="inline-form">
+        <button type="submit" class="btn btn-success">🔗 Đăng ký Webhook lên <%= bot.platform === 'zalo' ? 'Zalo' : 'Telegram' %></button>
+      </form>
+    <% } %>
   </div>
+  <p class="subtitle" style="margin-top:8px;">Lưu ý: Zalo Bot yêu cầu URL HTTPS public (Render hoặc ngrok) và phải bấm "Đăng ký Webhook" (gọi <code>setWebhook</code>) thì Zalo mới gửi tin nhắn về.</p>
 </div>
 
 <div class="two-col">
