@@ -1,0 +1,16 @@
+{
+  "name": "multi-bot-zalo",
+  "version": "1.0.0",
+  "description": "Multi-Bot Zalo Manager & Runner (SSR + Express + PostgreSQL)",
+  "main": "server.js",
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "scripts": {
+    "start": "node server.js"
+  },
+  "dependencies": {
+    "express": "^4.21.1",
+    "pg": "^8.13.1"
+  }
+}
