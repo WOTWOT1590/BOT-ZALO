@@ -57,12 +57,18 @@ if (text === '/info') {
   );
 }
 
-if (text === '/photo') {
-  return api.sendPhoto(
+if (text === '/photo' || text.startsWith('/photo ')) {
+  const customUrl = text.slice(6).trim();
+  const photoUrl = customUrl || 'https://httpbin.org/image/png';
+  const res = await api.sendPhoto(
     event.chatId,
-    'https://img.vietqr.io/image/MB-0123456789-compact2.png?amount=50000&addInfo=TEST',
+    photoUrl,
     '🖼️ Ảnh gửi từ Zalo Bot API (sendPhoto)'
   );
+  if (!res.ok) {
+    return reply('❌ Gửi ảnh thất bại: ' + JSON.stringify(res.data || res.error));
+  }
+  return res;
 }
 
 if (text === '/file') {
@@ -148,6 +154,37 @@ async function callZaloApi(token, method, body = {}) {
   return { ok: resp.ok && data.ok !== false, status: resp.status, data };
 }
 
+async function callZaloMultipartFromUrl(token, method, fields, fileField, fileUrl, defaultFileName) {
+  if (!token) {
+    return { ok: false, status: 401, data: { ok: false, description: 'Chưa cấu hình BOT_TOKEN' } };
+  }
+  const dl = await fetch(fileUrl, { redirect: 'follow', signal: AbortSignal.timeout(15000) });
+  if (!dl.ok) {
+    return { ok: false, status: dl.status, data: { ok: false, description: `Không tải được file từ URL (${dl.status})` } };
+  }
+  const contentType = dl.headers.get('content-type') || 'application/octet-stream';
+  const buf = await dl.arrayBuffer();
+  const form = new FormData();
+  for (const [k, v] of Object.entries(fields)) {
+    if (v !== undefined && v !== null && v !== '') form.append(k, String(v));
+  }
+  let fileName = defaultFileName;
+  if (contentType.includes('jpeg') || contentType.includes('jpg')) fileName = 'image.jpg';
+  else if (contentType.includes('webp')) fileName = 'image.webp';
+  else if (contentType.includes('png')) fileName = 'image.png';
+
+  form.append(fileField, new Blob([buf], { type: contentType }), fileName);
+
+  const url = `https://bot-api.zaloplatforms.com/bot${encodeURIComponent(token)}/${method}`;
+  const resp = await fetch(url, {
+    method: 'POST',
+    body: form,
+    signal: AbortSignal.timeout(15000),
+  });
+  const data = await resp.json().catch(() => ({ ok: false, status: resp.status }));
+  return { ok: resp.ok && data.ok !== false, status: resp.status, data };
+}
+
 function splitChunks(text, maxLen = 2000) {
   const s = String(text || '');
   if (s.length <= maxLen) return [s];
@@ -219,16 +256,53 @@ async function runBotCode(event, { dryRun = false, codeOverride = null } = {}) {
       }
       return results.length === 1 ? results[0] : results;
     },
-    sendPhoto: (chatId, photo, caption = '') => {
-      const body = { chat_id: String(chatId), photo: String(photo) };
+    sendPhoto: async (chatId, photo, caption = '', opts = {}) => {
+      const cleanUrl = String(photo || '').trim();
+      const body = { chat_id: String(chatId), photo: cleanUrl };
       if (caption) body.caption = String(caption).slice(0, 2000);
-      return execApi('sendPhoto', body);
+      if (dryRun) return execApi('sendPhoto', body);
+
+      // Thử gửi bằng URL trước (nhanh), nếu lỗi (VD: 424 URL redirect/query) tự fallback sang multipart upload!
+      if (!opts.upload) {
+        const res = await execApi('sendPhoto', body);
+        if (res.ok) return res;
+      }
+      const uploadRes = await callZaloMultipartFromUrl(
+        state.botToken,
+        'sendPhoto',
+        { chat_id: String(chatId), caption: caption ? String(caption).slice(0, 2000) : '' },
+        'photo',
+        cleanUrl,
+        'image.png'
+      );
+      actions.push({ method: 'sendPhoto(multipart)', payload: { chat_id: String(chatId), photo: cleanUrl }, res: uploadRes });
+      return uploadRes;
     },
-    sendFile: (chatId, fileUrl, fileName = '', caption = '') => {
-      const body = { chat_id: String(chatId), file_url: String(fileUrl) };
+    sendFile: async (chatId, fileUrl, fileName = '', caption = '', opts = {}) => {
+      const cleanUrl = String(fileUrl || '').trim();
+      const body = { chat_id: String(chatId), file_url: cleanUrl };
       if (fileName) body.file_name = String(fileName).slice(0, 255);
       if (caption) body.caption = String(caption).slice(0, 2000);
-      return execApi('sendFile', body);
+      if (dryRun) return execApi('sendFile', body);
+
+      if (!opts.upload) {
+        const res = await execApi('sendFile', body);
+        if (res.ok) return res;
+      }
+      const uploadRes = await callZaloMultipartFromUrl(
+        state.botToken,
+        'sendFile',
+        {
+          chat_id: String(chatId),
+          file_name: fileName ? String(fileName).slice(0, 255) : '',
+          caption: caption ? String(caption).slice(0, 2000) : '',
+        },
+        'file',
+        cleanUrl,
+        fileName || 'file.pdf'
+      );
+      actions.push({ method: 'sendFile(multipart)', payload: { chat_id: String(chatId), file_url: cleanUrl }, res: uploadRes });
+      return uploadRes;
     },
     sendVoice: (chatId, voiceUrl) =>
       execApi('sendVoice', { chat_id: String(chatId), voice_url: String(voiceUrl) }),
@@ -391,10 +465,20 @@ app.post('/webhook', (req, res) => {
 
   setImmediate(async () => {
     const result = await runBotCode(event, { dryRun: false });
+    const apiErrors = result.actions
+      .filter((a) => a.res && !a.res.ok)
+      .map((a) => `${a.method}: ${JSON.stringify(a.res.data)}`);
+    const hasApiError = apiErrors.length > 0;
     addLog(
       'webhook',
-      result.ok ? 'success' : 'error',
-      `${event.senderName || event.senderId}: "${event.text}" -> ${result.ok ? `${result.actions.length} API calls` : result.error}`,
+      !result.ok || hasApiError ? 'error' : 'success',
+      `${event.senderName || event.senderId}: "${event.text}" -> ${
+        !result.ok
+          ? result.error
+          : hasApiError
+          ? apiErrors.join(' | ')
+          : `${result.actions.length} API calls OK`
+      }`,
       result.durationMs
     );
   });
