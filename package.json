@@ -1,16 +1,15 @@
 {
-  "name": "zalo-bot-nmt",
+  "name": "zalo-bot-render-controller",
   "version": "1.0.0",
-  "description": "Zalo Bot Platform control server with dynamic VM handler, secret_token verification, and env access",
+  "description": "Single-file Zalo Bot Platform controller, webhook runner, and live code editor for Render",
   "main": "server.js",
   "scripts": {
     "start": "node server.js"
   },
-  "dependencies": {
-    "express": "^4.21.2",
-    "pg": "^8.13.1"
-  },
   "engines": {
-    "node": ">=18.17.0"
+    "node": ">=20.0.0"
+  },
+  "dependencies": {
+    "express": "^4.21.2"
   }
 }
