@@ -5,6 +5,7 @@ const path = require('node:path');
 const vm = require('node:vm');
 const crypto = require('node:crypto');
 const express = require('express');
+const sharp = require('sharp');
 
 // ============================================================================
 // 1. CẤU HÌNH MÔI TRƯỜNG (ENV)
@@ -59,16 +60,29 @@ if (text === '/info') {
 
 if (text === '/photo' || text.startsWith('/photo ')) {
   const customUrl = text.slice(6).trim();
-  const photoUrl = customUrl || 'https://httpbin.org/image/png';
+  const photoUrl =
+    customUrl ||
+    'https://img.vietqr.io/image/MB-0123456789-compact2.png?amount=50000&addInfo=TEST';
   const res = await api.sendPhoto(
     event.chatId,
     photoUrl,
-    '🖼️ Ảnh gửi từ Zalo Bot API (sendPhoto)'
+    '🖼️ Ảnh / Mã QR gửi từ Zalo Bot API (sendPhoto)'
   );
   if (!res.ok) {
     return reply('❌ Gửi ảnh thất bại: ' + JSON.stringify(res.data || res.error));
   }
   return res;
+}
+
+if (text === '/qr') {
+  return api.sendVietQR(event.chatId, {
+    bankId: 'MB',
+    accountNo: '0123456789',
+    amount: 50000,
+    addInfo: 'THANH TOAN',
+    accountName: 'ZALO BOT SHOP',
+    caption: '🏦 Quét mã VietQR để thanh toán 50.000đ',
+  });
 }
 
 if (text === '/file') {
@@ -158,22 +172,40 @@ async function callZaloMultipartFromUrl(token, method, fields, fileField, fileUr
   if (!token) {
     return { ok: false, status: 401, data: { ok: false, description: 'Chưa cấu hình BOT_TOKEN' } };
   }
-  const dl = await fetch(fileUrl, { redirect: 'follow', signal: AbortSignal.timeout(15000) });
+  const dl = await fetch(fileUrl, {
+    redirect: 'follow',
+    headers: {
+      'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
+      Accept: 'image/png,image/jpeg,image/webp,image/svg+xml,image/*,*/*;q=0.8',
+    },
+    signal: AbortSignal.timeout(15000),
+  });
   if (!dl.ok) {
     return { ok: false, status: dl.status, data: { ok: false, description: `Không tải được file từ URL (${dl.status})` } };
   }
-  const contentType = dl.headers.get('content-type') || 'application/octet-stream';
-  const buf = await dl.arrayBuffer();
+  let contentType = (dl.headers.get('content-type') || 'application/octet-stream').toLowerCase();
+  let finalBuf = Buffer.from(await dl.arrayBuffer());
+  let fileName = defaultFileName;
+
+  // Nếu là SVG (VD: img.vietqr.io trả về image/svg+xml dù đuôi .png), convert sang PNG thật!
+  const headText = finalBuf.subarray(0, 200).toString('utf8').trimStart();
+  if (contentType.includes('svg') || headText.startsWith('<svg') || headText.startsWith('<?xml')) {
+    finalBuf = await sharp(finalBuf).png().toBuffer();
+    contentType = 'image/png';
+    fileName = 'qr.png';
+  } else if (contentType.includes('jpeg') || contentType.includes('jpg')) {
+    fileName = 'image.jpg';
+  } else if (contentType.includes('webp')) {
+    fileName = 'image.webp';
+  } else if (contentType.includes('png')) {
+    fileName = 'image.png';
+  }
+
   const form = new FormData();
   for (const [k, v] of Object.entries(fields)) {
     if (v !== undefined && v !== null && v !== '') form.append(k, String(v));
   }
-  let fileName = defaultFileName;
-  if (contentType.includes('jpeg') || contentType.includes('jpg')) fileName = 'image.jpg';
-  else if (contentType.includes('webp')) fileName = 'image.webp';
-  else if (contentType.includes('png')) fileName = 'image.png';
-
-  form.append(fileField, new Blob([buf], { type: contentType }), fileName);
+  form.append(fileField, new Blob([finalBuf], { type: contentType }), fileName);
 
   const url = `https://bot-api.zaloplatforms.com/bot${encodeURIComponent(token)}/${method}`;
   const resp = await fetch(url, {
@@ -310,6 +342,17 @@ async function runBotCode(event, { dryRun = false, codeOverride = null } = {}) {
       execApi('sendSticker', { chat_id: String(chatId), sticker: String(stickerId) }),
     sendChatAction: (chatId, action = 'typing') =>
       execApi('sendChatAction', { chat_id: String(chatId), action }),
+    sendVietQR: async (
+      chatId,
+      { bankId = 'MB', accountNo = '', amount = 0, addInfo = '', accountName = '', template = 'compact2', caption = '' } = {}
+    ) => {
+      const p = new URLSearchParams();
+      if (amount) p.set('amount', String(amount));
+      if (addInfo) p.set('addInfo', String(addInfo));
+      if (accountName) p.set('accountName', String(accountName));
+      const qrUrl = `https://img.vietqr.io/image/${encodeURIComponent(bankId)}-${encodeURIComponent(accountNo)}-${encodeURIComponent(template)}.png?${p.toString()}`;
+      return api.sendPhoto(chatId, qrUrl, caption || `🏦 Mã VietQR thanh toán ${amount ? Number(amount).toLocaleString('vi-VN') + 'đ' : ''}`);
+    },
   });
 
   const reply = (text, opts = {}) => api.sendMessage(event.chatId, text, opts);
