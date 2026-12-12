@@ -406,31 +406,50 @@ function createJsonStorage() {
 }
 
 function createPgStorage(connectionString) {
-  const isLocalDb = /localhost|127\.0\.0\.1/i.test(connectionString);
-  const useSsl = process.env.DATABASE_SSL === 'false' || isLocalDb
+  const rawConn = String(connectionString || '').trim().replace(/^['"]+|['"]+$/g, '');
+  let parsedUrl = null;
+  try {
+    parsedUrl = new URL(rawConn);
+  } catch (_) {
+    parsedUrl = null;
+  }
+
+  const host = parsedUrl ? parsedUrl.hostname : '';
+  const isLocalDb = !host
+    ? /localhost|127\.0\.0\.1/i.test(rawConn)
+    : (host === 'localhost' || host === '127.0.0.1' || host === '::1');
+
+  // Luôn bật SSL cho mọi PostgreSQL từ xa (Render/Neon/Supabase), bỏ qua DATABASE_SSL=false hay PGSSLMODE
+  const useSsl = (process.env.FORCE_NO_SSL === 'true' || isLocalDb)
     ? false
     : { rejectUnauthorized: false };
 
-  let cleanConnectionString = String(connectionString || '').trim();
-  if (useSsl && cleanConnectionString) {
-    try {
-      const parsed = new URL(cleanConnectionString);
-      parsed.searchParams.delete('sslmode');
-      cleanConnectionString = parsed.toString();
-    } catch (_) {
-      cleanConnectionString = cleanConnectionString
-        .replace(/([?&])sslmode=[^&]*&?/gi, '$1')
-        .replace(/[?&]$/, '');
-    }
+  let poolConfig;
+  if (parsedUrl && parsedUrl.hostname) {
+    poolConfig = {
+      host: parsedUrl.hostname,
+      port: parsedUrl.port ? parseInt(parsedUrl.port, 10) : 5432,
+      user: decodeURIComponent(parsedUrl.username || ''),
+      password: decodeURIComponent(parsedUrl.password || ''),
+      database: decodeURIComponent((parsedUrl.pathname || '').replace(/^\//, '')),
+      ssl: useSsl,
+      max: 10,
+      idleTimeoutMillis: 30000,
+      connectionTimeoutMillis: 10000,
+    };
+  } else {
+    const cleanConn = rawConn.replace(/([?&])sslmode=[^&]*&?/gi, '$1').replace(/[?&]$/, '');
+    poolConfig = {
+      connectionString: cleanConn,
+      ssl: useSsl,
+      max: 10,
+      idleTimeoutMillis: 30000,
+      connectionTimeoutMillis: 10000,
+    };
   }
 
-  const pool = new Pool({
-    connectionString: cleanConnectionString,
-    ssl: useSsl,
-    max: 10,
-    idleTimeoutMillis: 30000,
-    connectionTimeoutMillis: 10000,
-  });
+  console.log(`[PG] Connecting to host=${host || 'from-uri'} ssl=${Boolean(useSsl)}`);
+  const pool = new Pool(poolConfig);
 
   // Dùng tiền tố zalo_ để tránh xung đột với bảng bots (id INTEGER) có sẵn trên DB dùng chung
   const SCHEMA = `
