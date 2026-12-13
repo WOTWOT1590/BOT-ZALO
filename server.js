@@ -21,6 +21,7 @@ const MAX_LOGS_PER_BOT = 200;
 const DEDUP_MAX_SIZE = 500;
 const DEDUP_TTL_MS = 10 * 60 * 1000;
 const VM_SYNC_TIMEOUT_MS = 5000;
+const VM_ASYNC_TIMEOUT_MS = 15000;
 const FETCH_TIMEOUT_MS = 10000;
 
 if (!process.env.ADMIN_PASS) {
@@ -36,7 +37,7 @@ function sha256Buffer(input) {
 }
 
 function safeCompareSecret(provided, expected) {
-  if (!expected) return true;
+  if (!expected) return false;
   if (!provided || typeof provided !== 'string') return false;
   return crypto.timingSafeEqual(sha256Buffer(provided), sha256Buffer(expected));
 }
@@ -617,6 +618,34 @@ function buildZaloSdk(bot, opts = {}) {
         ...(caption ? { caption } : {}),
         ...extra
       }),
+    sendFileBuffer: async (chatId, buffer, fileName, caption = '') => {
+      const meta = {
+        chat_id: String(chatId),
+        file_name: fileName,
+        caption: truncateZaloText(caption, 2000),
+        multipart: true
+      };
+      if (opts.recorder) opts.recorder.push({ method: 'sendFile(multipart)', payload: meta, dryRun: Boolean(opts.dryRun) });
+      if (opts.dryRun) return { ok: true, dry_run: true, result: { message_id: `dry_${Date.now()}` } };
+      if (!bot.bot_token) throw new Error('Bot chưa cấu hình bot_token khi gọi sendFile');
+
+      const form = new FormData();
+      form.append('chat_id', String(chatId));
+      form.append('file', new Blob([buffer]), fileName);
+      if (fileName) form.append('file_name', fileName);
+      if (caption) form.append('caption', truncateZaloText(caption, 2000));
+
+      const res = await fetch(`${ZALO_API_BASE}/bot${encodeURIComponent(bot.bot_token)}/sendFile`, {
+        method: 'POST',
+        body: form,
+        signal: AbortSignal.timeout(FETCH_TIMEOUT_MS)
+      });
+      const json = await res.json().catch(() => ({ ok: false, description: `HTTP ${res.status}` }));
+      if (!res.ok || json.ok === false) {
+        throw new Error(`Zalo API sendFile lỗi (${json.error_code || res.status}): ${json.description || 'Unknown error'}`);
+      }
+      return json;
+    },
     sendChatAction: (chatId, action = 'typing') =>
       exec('sendChatAction', { chat_id: String(chatId), action }),
 
@@ -671,7 +700,16 @@ function normalizeZaloEvent(rawBody) {
 async function runScriptInSandbox(bot, script, event, { dryRun = false } = {}) {
   const outboundCalls = [];
   const consoleLogs = [];
-  const sdk = buildZaloSdk(bot, { dryRun, recorder: outboundCalls });
+  const baseSdk = buildZaloSdk(bot, { dryRun, recorder: outboundCalls });
+  const sdk = {
+    ...baseSdk,
+    sendVoice: (chatId, voiceUrl, extra = {}) => {
+      if (event.chatType === 'GROUP') {
+        consoleLogs.push('[WARN] Zalo sendVoice chỉ hỗ trợ chat 1-1 (PRIVATE), có thể không hiển thị trong GROUP.');
+      }
+      return baseSdk.sendVoice(chatId, voiceUrl, extra);
+    }
+  };
   let replied = false;
 
   const safeFetch = (url, init = {}) => {
@@ -740,7 +778,7 @@ async function runScriptInSandbox(bot, script, event, { dryRun = false } = {}) {
     await Promise.race([
       promiseResult,
       new Promise((_, reject) => {
-        asyncTimer = setTimeout(() => reject(new Error('VM Async Execution Timeout (>15s)')), 15000);
+        asyncTimer = setTimeout(() => reject(new Error(`VM Async Execution Timeout (>${VM_ASYNC_TIMEOUT_MS}ms)`)), VM_ASYNC_TIMEOUT_MS);
       })
     ]);
   } finally {
@@ -878,6 +916,21 @@ app.set('trust proxy', 1);
 app.use(express.json({ limit: '1mb' }));
 app.use(express.static(path.join(__dirname, 'public')));
 
+app.get('/', (req, res) => {
+  const publicHtml = path.join(__dirname, 'public', 'index.html');
+  const rootHtml = path.join(__dirname, 'index.html');
+  if (fs.existsSync(publicHtml)) return res.sendFile(publicHtml);
+  if (fs.existsSync(rootHtml)) return res.sendFile(rootHtml);
+  res.status(404).type('html').send(
+    '<h3>Chưa tìm thấy file giao diện!</h3>' +
+    '<p>Hãy lưu code giao diện vào <code>public/index.html</code> rồi tải lại trang.</p>'
+  );
+});
+
+app.get('/health', (req, res) => {
+  res.json({ ok: true, uptime: Math.round(process.uptime()), storage: db.getModeLabel() });
+});
+
 /* Middleware xác thực x-admin-key cho toàn bộ /api/* */
 function requireAdminAuth(req, res, next) {
   const key = req.headers['x-admin-key'];
@@ -896,7 +949,7 @@ async function handleZaloWebhook(req, res) {
   }
 
   const incomingSecret = req.headers['x-bot-api-secret-token'];
-  if (bot.secret_token && !safeCompareSecret(String(incomingSecret || ''), bot.secret_token)) {
+  if (!safeCompareSecret(String(incomingSecret || ''), bot.secret_token)) {
     return res.status(401).json({ ok: false, error: 'Invalid X-Bot-Api-Secret-Token' });
   }
 
@@ -1015,10 +1068,12 @@ app.post('/api/bots/:botId/test', requireAdminAuth, async (req, res) => {
   try {
     const bot = await db.getBot(req.params.botId);
     if (!bot) return res.status(404).json({ ok: false, error: 'Không tìm thấy bot' });
-    if (!bot.active_script_id) return res.status(400).json({ ok: false, error: 'Bot chưa bật kịch bản nào' });
 
-    const script = await db.getScript(bot.active_script_id);
-    if (!script) return res.status(404).json({ ok: false, error: 'Không tìm thấy kịch bản đang bật' });
+    const targetScriptId = String(req.body?.scriptId || bot.active_script_id || '').trim();
+    if (!targetScriptId) return res.status(400).json({ ok: false, error: 'Bot chưa chọn hoặc bật kịch bản nào' });
+
+    const script = await db.getScript(targetScriptId);
+    if (!script) return res.status(404).json({ ok: false, error: `Không tìm thấy kịch bản "${targetScriptId}"` });
 
     const dryRun = req.body?.dryRun !== false;
     const senderId = String(req.body?.senderId || 'user_test_8899');
