@@ -1,0 +1,1970 @@
+<!DOCTYPE html>
+<html lang="vi" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ZALO BOT RUNNER // Multi-Bot & VM Control Plane</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;500;600&family=Space+Grotesk:wght@500;600;700&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/bootstrap-icons@1.11.3/font/bootstrap-icons.min.css" />
+  <script>
+    (function () {
+      const saved = localStorage.getItem('zbr-theme');
+      const prefersDark = window.matchMedia('(prefers-color-scheme: dark)').matches;
+      document.documentElement.setAttribute('data-theme', saved || (prefersDark ? 'dark' : 'light'));
+    })();
+  </script>
+  <style>
+    :root {
+      --font-display: 'Space Grotesk', -apple-system, BlinkMacSystemFont, sans-serif;
+      --font-sans: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
+      --font-mono: 'JetBrains Mono', monospace;
+      --sidebar-w: 272px;
+      --sidebar-collapsed-w: 76px;
+      --header-h: 64px;
+      --radius-lg: 16px;
+      --radius-md: 12px;
+      --radius-sm: 8px;
+      --ease: cubic-bezier(0.2, 0.8, 0.2, 1);
+    }
+
+    [data-theme="dark"] {
+      --bg-canvas: #040711;
+      --bg-elevated: #0a1020;
+      --bg-code: #060b16;
+      --bg-glass: rgba(12, 19, 36, 0.78);
+      --bg-glass-hover: rgba(19, 29, 54, 0.92);
+      --bg-subtle: rgba(255, 255, 255, 0.045);
+      --border-hairline: rgba(255, 255, 255, 0.085);
+      --border-strong: rgba(56, 189, 248, 0.34);
+      --grid-line: rgba(56, 189, 248, 0.045);
+      --nebula-1: rgba(0, 104, 255, 0.18);
+      --nebula-2: rgba(139, 92, 246, 0.15);
+      --text-primary: #f1f5f9;
+      --text-secondary: #94a3b8;
+      --text-muted: #64748b;
+      --accent: #38bdf8;
+      --accent-zalo: #0068ff;
+      --accent-purple: #a78bfa;
+      --success: #10b981;
+      --success-bg: rgba(16, 185, 129, 0.14);
+      --warning: #f59e0b;
+      --warning-bg: rgba(245, 158, 11, 0.14);
+      --danger: #f43f5e;
+      --danger-bg: rgba(244, 63, 94, 0.14);
+      --shadow-card: 0 16px 38px -10px rgba(0, 0, 0, 0.65);
+    }
+
+    [data-theme="light"] {
+      --bg-canvas: #f1f5f9;
+      --bg-elevated: #ffffff;
+      --bg-code: #f8fafc;
+      --bg-glass: rgba(255, 255, 255, 0.88);
+      --bg-glass-hover: #ffffff;
+      --bg-subtle: rgba(15, 23, 42, 0.04);
+      --border-hairline: rgba(15, 23, 42, 0.09);
+      --border-strong: rgba(2, 132, 199, 0.32);
+      --grid-line: rgba(15, 23, 42, 0.04);
+      --nebula-1: rgba(0, 104, 255, 0.07);
+      --nebula-2: rgba(124, 58, 237, 0.06);
+      --text-primary: #0f172a;
+      --text-secondary: #475569;
+      --text-muted: #94a3b8;
+      --accent: #0284c7;
+      --accent-zalo: #0068ff;
+      --accent-purple: #7c3aed;
+      --success: #059669;
+      --success-bg: rgba(5, 150, 105, 0.11);
+      --warning: #d97706;
+      --warning-bg: rgba(217, 119, 6, 0.11);
+      --danger: #e11d48;
+      --danger-bg: rgba(225, 29, 72, 0.11);
+      --shadow-card: 0 10px 28px -8px rgba(15, 23, 42, 0.08);
+    }
+
+    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+
+    body {
+      font-family: var(--font-sans);
+      background-color: var(--bg-canvas);
+      color: var(--text-primary);
+      min-height: 100vh;
+      overflow-x: hidden;
+      line-height: 1.5;
+      -webkit-font-smoothing: antialiased;
+      background-image:
+        radial-gradient(circle at 14% 0%, var(--nebula-1), transparent 45%),
+        radial-gradient(circle at 88% 8%, var(--nebula-2), transparent 42%),
+        linear-gradient(to right, var(--grid-line) 1px, transparent 1px),
+        linear-gradient(to bottom, var(--grid-line) 1px, transparent 1px);
+      background-size: 100% 100%, 100% 100%, 34px 34px, 34px 34px;
+      transition: background-color 0.25s var(--ease), color 0.25s var(--ease);
+    }
+
+    .tabular { font-variant-numeric: tabular-nums; }
+    .mono { font-family: var(--font-mono); }
+
+    .app-shell { display: flex; min-height: 100vh; }
+
+    /* Sidebar */
+    .sidebar {
+      position: fixed;
+      inset: 0 auto 0 0;
+      width: var(--sidebar-w);
+      background: var(--bg-glass);
+      backdrop-filter: blur(18px);
+      -webkit-backdrop-filter: blur(18px);
+      border-right: 1px solid var(--border-hairline);
+      display: flex;
+      flex-direction: column;
+      z-index: 40;
+      transition: width 0.25s var(--ease), transform 0.25s var(--ease);
+    }
+
+    body.sidebar-collapsed .sidebar { width: var(--sidebar-collapsed-w); }
+
+    .brand-bar {
+      height: var(--header-h);
+      padding: 0 18px;
+      display: flex;
+      align-items: center;
+      border-bottom: 1px solid var(--border-hairline);
+    }
+
+    .brand-logo {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      text-decoration: none;
+      color: var(--text-primary);
+      overflow: hidden;
+      white-space: nowrap;
+    }
+
+    .brand-mark {
+      width: 36px;
+      height: 36px;
+      border-radius: 10px;
+      background: linear-gradient(135deg, var(--accent-zalo), var(--accent-purple));
+      display: grid;
+      place-items: center;
+      color: #fff;
+      font-size: 17px;
+      flex-shrink: 0;
+      box-shadow: 0 0 22px rgba(0, 104, 255, 0.45);
+    }
+
+    .brand-title {
+      font-family: var(--font-display);
+      font-weight: 700;
+      font-size: 15px;
+      letter-spacing: 0.04em;
+    }
+
+    .brand-sub {
+      font-family: var(--font-mono);
+      font-size: 10px;
+      color: var(--accent);
+      display: block;
+    }
+
+    body.sidebar-collapsed .brand-text-wrap,
+    body.sidebar-collapsed .nav-label,
+    body.sidebar-collapsed .nav-section-title,
+    body.sidebar-collapsed .sidebar-footer-text {
+      display: none;
+    }
+
+    .nav-scroll {
+      flex: 1;
+      padding: 16px 12px;
+      overflow-y: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 20px;
+    }
+
+    .nav-section-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 0 10px 8px;
+    }
+
+    .nav-section-title {
+      font-family: var(--font-mono);
+      font-size: 10px;
+      text-transform: uppercase;
+      letter-spacing: 0.12em;
+      color: var(--text-muted);
+    }
+
+    .nav-list { list-style: none; display: flex; flex-direction: column; gap: 4px; }
+
+    .nav-btn {
+      width: 100%;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 10px 12px;
+      border-radius: var(--radius-sm);
+      border: 1px solid transparent;
+      background: transparent;
+      color: var(--text-secondary);
+      font-family: var(--font-sans);
+      font-size: 13.5px;
+      font-weight: 500;
+      cursor: pointer;
+      transition: all 0.18s var(--ease);
+      white-space: nowrap;
+      text-align: left;
+    }
+
+    .nav-btn-left { display: flex; align-items: center; gap: 11px; min-width: 0; }
+    body.sidebar-collapsed .nav-btn { justify-content: center; padding: 11px; }
+    .nav-btn i { font-size: 16px; flex-shrink: 0; }
+    .nav-btn:hover { background: var(--bg-subtle); color: var(--text-primary); }
+
+    .nav-btn.active {
+      background: linear-gradient(90deg, rgba(0, 104, 255, 0.2), rgba(56, 189, 248, 0.06));
+      border-color: rgba(56, 189, 248, 0.3);
+      color: var(--text-primary);
+    }
+    .nav-btn.active i { color: var(--accent); }
+
+    .dot-status {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: var(--success);
+      box-shadow: 0 0 8px var(--success);
+      flex-shrink: 0;
+    }
+    .dot-status.off { background: var(--text-muted); box-shadow: none; }
+
+    .sidebar-footer {
+      padding: 14px;
+      border-top: 1px solid var(--border-hairline);
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .storage-chip {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      padding: 9px 10px;
+      border-radius: var(--radius-sm);
+      background: var(--bg-subtle);
+      border: 1px solid var(--border-hairline);
+      font-size: 12px;
+    }
+    .storage-chip i { color: var(--accent); font-size: 15px; flex-shrink: 0; }
+
+    /* Main Wrap */
+    .main-wrap {
+      flex: 1;
+      margin-left: var(--sidebar-w);
+      min-width: 0;
+      display: flex;
+      flex-direction: column;
+      transition: margin-left 0.25s var(--ease);
+    }
+    body.sidebar-collapsed .main-wrap { margin-left: var(--sidebar-collapsed-w); }
+
+    /* Topbar */
+    .topbar {
+      position: sticky;
+      top: 0;
+      height: var(--header-h);
+      padding: 0 24px;
+      background: var(--bg-glass);
+      backdrop-filter: blur(18px);
+      -webkit-backdrop-filter: blur(18px);
+      border-bottom: 1px solid var(--border-hairline);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      z-index: 30;
+    }
+
+    .topbar-left, .topbar-right { display: flex; align-items: center; gap: 10px; }
+
+    .icon-btn {
+      width: 36px;
+      height: 36px;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--border-hairline);
+      background: var(--bg-subtle);
+      color: var(--text-secondary);
+      display: grid;
+      place-items: center;
+      cursor: pointer;
+      font-size: 15px;
+      transition: all 0.18s var(--ease);
+    }
+    .icon-btn:hover {
+      border-color: var(--border-strong);
+      color: var(--text-primary);
+      background: var(--bg-glass-hover);
+    }
+
+    .pill-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      height: 36px;
+      padding: 0 12px;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--border-hairline);
+      background: var(--bg-subtle);
+      color: var(--text-primary);
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      cursor: pointer;
+      transition: all 0.18s var(--ease);
+    }
+    .pill-btn:hover { border-color: var(--border-strong); }
+
+    /* Workspace */
+    .container {
+      width: 100%;
+      max-width: 1480px;
+      margin: 0 auto;
+      padding: 24px;
+      display: flex;
+      flex-direction: column;
+      gap: 20px;
+    }
+
+    .page-header {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 14px;
+    }
+
+    .page-title {
+      font-family: var(--font-display);
+      font-size: 24px;
+      font-weight: 700;
+      letter-spacing: -0.02em;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+
+    .page-subtitle {
+      font-size: 13px;
+      color: var(--text-secondary);
+      margin-top: 3px;
+    }
+
+    .btn-group { display: flex; flex-wrap: wrap; gap: 9px; }
+
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      height: 36px;
+      padding: 0 14px;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--border-hairline);
+      background: var(--bg-glass);
+      color: var(--text-primary);
+      font-family: var(--font-sans);
+      font-size: 13px;
+      font-weight: 500;
+      cursor: pointer;
+      transition: all 0.16s var(--ease);
+    }
+    .btn:hover { border-color: var(--border-strong); background: var(--bg-glass-hover); }
+    .btn:disabled { opacity: 0.45; cursor: not-allowed; }
+
+    .btn-primary {
+      border: none;
+      background: linear-gradient(135deg, var(--accent-zalo), var(--accent));
+      color: #ffffff;
+      font-weight: 600;
+      box-shadow: 0 6px 20px -4px rgba(0, 104, 255, 0.5);
+    }
+    .btn-primary:hover { transform: translateY(-1px); opacity: 0.95; }
+
+    .btn-success {
+      border: none;
+      background: linear-gradient(135deg, #059669, #10b981);
+      color: #ffffff;
+      font-weight: 600;
+    }
+
+    .btn-danger {
+      color: var(--danger);
+      border-color: rgba(244, 63, 94, 0.25);
+      background: var(--danger-bg);
+    }
+    .btn-danger:hover { border-color: var(--danger); }
+
+    /* Cards & KPI */
+    .glass-card {
+      background: var(--bg-glass);
+      backdrop-filter: blur(16px);
+      -webkit-backdrop-filter: blur(16px);
+      border: 1px solid var(--border-hairline);
+      border-radius: var(--radius-lg);
+      box-shadow: var(--shadow-card);
+    }
+
+    .kpi-grid {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 16px;
+    }
+
+    .kpi-card {
+      padding: 18px 20px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+
+    .kpi-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 12.5px;
+      color: var(--text-secondary);
+    }
+
+    .kpi-val {
+      font-family: var(--font-display);
+      font-size: 22px;
+      font-weight: 700;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .kpi-foot {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 12px;
+      color: var(--text-muted);
+    }
+
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-family: var(--font-mono);
+      font-size: 11px;
+      font-weight: 600;
+    }
+    .badge-up { color: var(--success); background: var(--success-bg); }
+    .badge-down { color: var(--danger); background: var(--danger-bg); }
+    .badge-warn { color: var(--warning); background: var(--warning-bg); }
+    .badge-info { color: var(--accent); background: rgba(56, 189, 248, 0.14); }
+
+    /* Workspace Tabs */
+    .tab-bar {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      padding: 5px;
+      border-radius: var(--radius-md);
+      background: var(--bg-glass);
+      border: 1px solid var(--border-hairline);
+      width: fit-content;
+      max-width: 100%;
+    }
+
+    .tab-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 8px 14px;
+      border-radius: var(--radius-sm);
+      border: none;
+      background: transparent;
+      color: var(--text-secondary);
+      font-family: var(--font-sans);
+      font-size: 13px;
+      font-weight: 500;
+      cursor: pointer;
+      transition: all 0.16s var(--ease);
+    }
+    .tab-btn:hover { color: var(--text-primary); }
+    .tab-btn.active {
+      background: var(--bg-elevated);
+      color: var(--text-primary);
+      box-shadow: 0 2px 8px rgba(0, 0, 0, 0.25);
+    }
+    .tab-btn.active i { color: var(--accent); }
+
+    .tab-pane { display: none; }
+    .tab-pane.active { display: block; }
+
+    /* Split Script IDE Grid */
+    .ide-grid {
+      display: grid;
+      grid-template-columns: 340px minmax(0, 1fr);
+      gap: 18px;
+      align-items: start;
+    }
+
+    .panel { padding: 20px; display: flex; flex-direction: column; gap: 16px; }
+
+    .panel-head {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+
+    .panel-title { font-family: var(--font-display); font-size: 16px; font-weight: 600; }
+    .panel-sub { font-size: 12.5px; color: var(--text-secondary); }
+
+    .script-list { display: flex; flex-direction: column; gap: 10px; }
+
+    .script-card {
+      padding: 13px 14px;
+      border-radius: var(--radius-md);
+      border: 1px solid var(--border-hairline);
+      background: var(--bg-subtle);
+      cursor: pointer;
+      transition: all 0.16s var(--ease);
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .script-card:hover { border-color: var(--border-strong); }
+    .script-card.selected {
+      border-color: var(--accent);
+      background: linear-gradient(135deg, rgba(0, 104, 255, 0.14), rgba(56, 189, 248, 0.05));
+    }
+
+    .script-card-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+    .script-name { font-weight: 600; font-size: 13.5px; }
+    .script-desc { font-size: 12px; color: var(--text-secondary); }
+
+    /* Form Controls */
+    .form-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 12px;
+    }
+
+    .field { display: flex; flex-direction: column; gap: 6px; }
+    .field label {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: var(--text-secondary);
+    }
+
+    .input, .select, .textarea {
+      width: 100%;
+      padding: 9px 12px;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--border-hairline);
+      background: var(--bg-subtle);
+      color: var(--text-primary);
+      font-family: var(--font-sans);
+      font-size: 13px;
+      outline: none;
+      transition: border-color 0.16s var(--ease);
+    }
+    .input:focus, .select:focus, .textarea:focus { border-color: var(--accent); }
+    .select option { background: var(--bg-elevated); }
+
+    /* Code Editor Box */
+    .sdk-bar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .sdk-chip {
+      padding: 4px 9px;
+      border-radius: 6px;
+      border: 1px solid var(--border-hairline);
+      background: var(--bg-subtle);
+      color: var(--accent);
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      cursor: pointer;
+    }
+    .sdk-chip:hover { border-color: var(--accent); }
+
+    .code-shell {
+      position: relative;
+      display: flex;
+      border-radius: var(--radius-md);
+      border: 1px solid var(--border-hairline);
+      background: var(--bg-code);
+      overflow: hidden;
+      min-height: 360px;
+    }
+
+    .line-gutter {
+      width: 46px;
+      padding: 14px 8px;
+      background: var(--bg-subtle);
+      border-right: 1px solid var(--border-hairline);
+      color: var(--text-muted);
+      font-family: var(--font-mono);
+      font-size: 12.5px;
+      line-height: 1.6;
+      text-align: right;
+      user-select: none;
+      overflow: hidden;
+    }
+
+    .code-area {
+      flex: 1;
+      border: none;
+      background: transparent;
+      color: var(--text-primary);
+      font-family: var(--font-mono);
+      font-size: 13px;
+      line-height: 1.6;
+      padding: 14px;
+      resize: vertical;
+      min-height: 360px;
+      outline: none;
+      tab-size: 2;
+      white-space: pre;
+      overflow-x: auto;
+    }
+
+    /* Tables */
+    .table-wrap {
+      width: 100%;
+      overflow-x: auto;
+      border-radius: var(--radius-md);
+      border: 1px solid var(--border-hairline);
+    }
+
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      text-align: left;
+      font-size: 13px;
+      min-width: 680px;
+    }
+
+    th {
+      padding: 11px 14px;
+      background: var(--bg-subtle);
+      color: var(--text-secondary);
+      font-family: var(--font-mono);
+      font-size: 11px;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      border-bottom: 1px solid var(--border-hairline);
+    }
+
+    td {
+      padding: 12px 14px;
+      border-bottom: 1px solid var(--border-hairline);
+      vertical-align: middle;
+    }
+    tbody tr:last-child td { border-bottom: none; }
+    tbody tr:hover { background: var(--bg-subtle); }
+
+    /* Output Console */
+    .console-out {
+      background: var(--bg-code);
+      border: 1px solid var(--border-hairline);
+      border-radius: var(--radius-md);
+      padding: 14px;
+      font-family: var(--font-mono);
+      font-size: 12.5px;
+      line-height: 1.6;
+      color: var(--text-primary);
+      white-space: pre-wrap;
+      min-height: 220px;
+      max-height: 400px;
+      overflow-y: auto;
+    }
+
+    /* Switch */
+    .switch {
+      position: relative;
+      display: inline-block;
+      width: 42px;
+      height: 23px;
+    }
+    .switch input { opacity: 0; width: 0; height: 0; }
+    .slider {
+      position: absolute;
+      inset: 0;
+      cursor: pointer;
+      background: var(--bg-elevated);
+      border: 1px solid var(--border-hairline);
+      border-radius: 999px;
+      transition: 0.2s var(--ease);
+    }
+    .slider::before {
+      content: "";
+      position: absolute;
+      height: 17px;
+      width: 17px;
+      left: 2px;
+      bottom: 2px;
+      background: var(--text-secondary);
+      border-radius: 50%;
+      transition: 0.2s var(--ease);
+    }
+    .switch input:checked + .slider { background: var(--accent-zalo); border-color: var(--accent); }
+    .switch input:checked + .slider::before { transform: translateX(19px); background: #fff; }
+
+    /* Modals */
+    .modal-backdrop {
+      position: fixed;
+      inset: 0;
+      background: rgba(2, 6, 16, 0.72);
+      backdrop-filter: blur(6px);
+      display: none;
+      place-items: center;
+      padding: 16px;
+      z-index: 60;
+    }
+    .modal-backdrop.open { display: grid; }
+
+    .modal-card {
+      width: min(520px, 95vw);
+      background: var(--bg-elevated);
+      border: 1px solid var(--border-strong);
+      border-radius: var(--radius-lg);
+      padding: 22px;
+      box-shadow: 0 24px 64px rgba(0, 0, 0, 0.7);
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+    }
+
+    /* Toast */
+    .toast-stack {
+      position: fixed;
+      right: 20px;
+      bottom: 20px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      z-index: 70;
+    }
+
+    .toast {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      padding: 11px 16px;
+      border-radius: var(--radius-sm);
+      background: var(--bg-elevated);
+      border: 1px solid var(--border-strong);
+      box-shadow: var(--shadow-card);
+      font-size: 13px;
+      animation: slideUp 0.2s var(--ease);
+    }
+
+    @keyframes slideUp {
+      from { opacity: 0; transform: translateY(10px); }
+      to { opacity: 1; transform: translateY(0); }
+    }
+
+    .drawer-backdrop {
+      display: none;
+      position: fixed;
+      inset: 0;
+      background: rgba(0, 0, 0, 0.55);
+      z-index: 35;
+    }
+
+    @media (max-width: 1180px) {
+      .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .ide-grid { grid-template-columns: minmax(0, 1fr); }
+    }
+
+    @media (max-width: 1023px) {
+      .sidebar { transform: translateX(-100%); width: var(--sidebar-w) !important; }
+      body.drawer-open .sidebar { transform: translateX(0); }
+      body.drawer-open .drawer-backdrop { display: block; }
+      .main-wrap { margin-left: 0 !important; }
+    }
+
+    @media (max-width: 640px) {
+      .kpi-grid, .form-grid { grid-template-columns: minmax(0, 1fr); }
+      .topbar, .container { padding-left: 14px; padding-right: 14px; }
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after { animation-duration: 0.01ms !important; transition-duration: 0.01ms !important; }
+    }
+  </style>
+</head>
+<body>
+  <div class="drawer-backdrop" id="drawerBackdrop"></div>
+
+  <div class="app-shell">
+    <!-- Sidebar: Danh sách Multi-Bot -->
+    <aside class="sidebar" aria-label="Danh sách Bot Zalo">
+      <div class="brand-bar">
+        <a href="#top" class="brand-logo">
+          <div class="brand-mark"><i class="bi bi-cpu-fill"></i></div>
+          <div class="brand-text-wrap">
+            <span class="brand-title">ZALO VM RUNNER</span>
+            <span class="brand-sub">MULTI-BOT · SANDBOX</span>
+          </div>
+        </a>
+      </div>
+
+      <nav class="nav-scroll">
+        <div>
+          <div class="nav-section-head">
+            <span class="nav-section-title">Danh sách Bot</span>
+            <button class="icon-btn" style="width:26px;height:26px;font-size:13px;" id="newBotSidebarBtn" title="Thêm Bot mới">
+              <i class="bi bi-plus-lg"></i>
+            </button>
+          </div>
+          <ul class="nav-list" id="botNavList"></ul>
+        </div>
+
+        <div>
+          <div class="nav-section-head">
+            <span class="nav-section-title">Quản trị Hệ thống</span>
+          </div>
+          <ul class="nav-list">
+            <li>
+              <button class="nav-btn" id="backupBtn">
+                <span class="nav-btn-left"><i class="bi bi-cloud-download"></i><span class="nav-label">Backup JSON</span></span>
+              </button>
+            </li>
+            <li>
+              <button class="nav-btn" id="openRestoreBtn">
+                <span class="nav-btn-left"><i class="bi bi-cloud-upload"></i><span class="nav-label">Restore JSON</span></span>
+              </button>
+            </li>
+            <li>
+              <button class="nav-btn" id="openAuthBtn">
+                <span class="nav-btn-left"><i class="bi bi-shield-lock"></i><span class="nav-label">Khóa x-admin-key</span></span>
+              </button>
+            </li>
+          </ul>
+        </div>
+      </nav>
+
+      <div class="sidebar-footer">
+        <div class="storage-chip">
+          <i class="bi bi-database-check"></i>
+          <div class="sidebar-footer-text">
+            <div style="font-weight:600;" id="storageModeLabel">PostgreSQL (pg.Pool)</div>
+            <div class="mono" style="font-size:10.5px;color:var(--text-muted);" id="connModeLabel">Live API Connected</div>
+          </div>
+        </div>
+      </div>
+    </aside>
+
+    <!-- Main Workspace -->
+    <div class="main-wrap">
+      <header class="topbar">
+        <div class="topbar-left">
+          <button class="icon-btn" id="sidebarToggle" aria-label="Thu gọn menu">
+            <i class="bi bi-layout-sidebar"></i>
+          </button>
+          <div class="mono" style="font-size:12.5px;color:var(--text-secondary);">
+            <span>OWNER_UID:</span>
+            <strong style="color:var(--accent);">fddd835f9800715e2811</strong>
+          </div>
+        </div>
+
+        <div class="topbar-right">
+          <button class="pill-btn" id="zaloSyncBtn" title="Gọi getMe & setWebhook lên Zalo">
+            <i class="bi bi-arrow-repeat" style="color:var(--accent);"></i>
+            <span>Zalo Sync</span>
+          </button>
+          <button class="pill-btn" id="refreshOverviewBtn" title="Đồng bộ lại từ Server">
+            <i class="bi bi-arrow-clockwise"></i>
+            <span>Reload</span>
+          </button>
+          <button class="icon-btn" id="themeToggle" aria-label="Đổi Sáng / Tối">
+            <i class="bi bi-sun" id="themeIcon"></i>
+          </button>
+        </div>
+      </header>
+
+      <main class="container">
+        <!-- Bot Header -->
+        <div class="page-header">
+          <div>
+            <div class="page-title">
+              <span id="currentBotName">Bot Mặc Định</span>
+              <span class="badge badge-info mono" id="currentBotIdBadge">default</span>
+              <span class="badge badge-up" id="currentBotStateBadge">ENABLED</span>
+            </div>
+            <p class="page-subtitle mono" id="webhookEndpointPreview">POST /webhook · SHA-256 timingSafeEqual · Idempotency 500 IDs / 10m</p>
+          </div>
+
+          <div class="btn-group">
+            <button class="btn" id="copyWebhookUrlBtn"><i class="bi bi-clipboard"></i> Copy Webhook URL</button>
+            <button class="btn btn-primary" id="newScriptBtn"><i class="bi bi-file-earmark-plus"></i> Tạo Script mới</button>
+          </div>
+        </div>
+
+        <!-- KPI Summary -->
+        <section class="kpi-grid">
+          <article class="glass-card kpi-card">
+            <div class="kpi-top">
+              <span>Script đang kích hoạt</span>
+              <i class="bi bi-play-circle" style="color:var(--accent);"></i>
+            </div>
+            <div class="kpi-val" id="kpiActiveScript">—</div>
+            <div class="kpi-foot">
+              <span>Lệnh Zalo: <code class="mono">/switch &lt;id&gt;</code></span>
+            </div>
+          </article>
+
+          <article class="glass-card kpi-card">
+            <div class="kpi-top">
+              <span>Tổng Script của Bot</span>
+              <i class="bi bi-code-square" style="color:var(--accent-purple);"></i>
+            </div>
+            <div class="kpi-val tabular" id="kpiScriptCount">0</div>
+            <div class="kpi-foot">
+              <span>Chạy độc lập trong VM Sandbox</span>
+            </div>
+          </article>
+
+          <article class="glass-card kpi-card">
+            <div class="kpi-top">
+              <span>Giới hạn VM & Outbound</span>
+              <i class="bi bi-stopwatch" style="color:var(--warning);"></i>
+            </div>
+            <div class="kpi-val tabular">5.000 ms / 10s</div>
+            <div class="kpi-foot">
+              <span>VM Sync 5s · Fetch Abort 10s</span>
+            </div>
+          </article>
+
+          <article class="glass-card kpi-card">
+            <div class="kpi-top">
+              <span>Nhật ký thực thi (Logs)</span>
+              <i class="bi bi-journal-code" style="color:var(--success);"></i>
+            </div>
+            <div class="kpi-val tabular" id="kpiLogCount">0 / 200</div>
+            <div class="kpi-foot">
+              <span>Tự cắt tỉa 200 dòng gần nhất</span>
+            </div>
+          </article>
+        </section>
+
+        <!-- Navigation Tabs -->
+        <div class="tab-bar" role="tablist">
+          <button class="tab-btn active" data-tab="scripts"><i class="bi bi-code-slash"></i> Kịch bản & Code Editor</button>
+          <button class="tab-btn" data-tab="tester"><i class="bi bi-terminal"></i> Giả lập VM (Dry Run / Live)</button>
+          <button class="tab-btn" data-tab="kv"><i class="bi bi-hdd-network"></i> KV Store (Scoped)</button>
+          <button class="tab-btn" data-tab="logs"><i class="bi bi-activity"></i> Execution Logs</button>
+          <button class="tab-btn" data-tab="settings"><i class="bi bi-sliders"></i> Cấu hình Bot & Token</button>
+        </div>
+
+        <!-- TAB 1: SCRIPTS & CODE EDITOR -->
+        <section class="tab-pane active" id="tab-scripts">
+          <div class="ide-grid">
+            <!-- Left: Script List -->
+            <div class="glass-card panel">
+              <div class="panel-head">
+                <div>
+                  <h2 class="panel-title">Danh sách Kịch bản</h2>
+                  <p class="panel-sub">Chỉ 1 script bật tại 1 thời điểm</p>
+                </div>
+              </div>
+              <div class="script-list" id="scriptList"></div>
+            </div>
+
+            <!-- Right: Code Editor -->
+            <div class="glass-card panel">
+              <div class="panel-head">
+                <div>
+                  <h2 class="panel-title" id="editorHeading">Trình soạn thảo VM Sandbox</h2>
+                  <p class="panel-sub" id="editorVersionMeta">Chưa chọn kịch bản</p>
+                </div>
+                <div class="btn-group">
+                  <button class="btn btn-success" id="activateScriptBtn"><i class="bi bi-lightning-fill"></i> Kích hoạt Script này</button>
+                  <button class="btn btn-primary" id="saveScriptBtn"><i class="bi bi-save"></i> Lưu (Tăng Version)</button>
+                  <button class="btn btn-danger" id="deleteScriptBtn"><i class="bi bi-trash"></i> Xóa</button>
+                </div>
+              </div>
+
+              <div class="form-grid">
+                <div class="field">
+                  <label>Script ID (Dùng cho /switch)</label>
+                  <input type="text" class="input mono" id="scriptIdInput" placeholder="vd: ban_key_auto" />
+                </div>
+                <div class="field">
+                  <label>Tiêu đề kịch bản</label>
+                  <input type="text" class="input" id="scriptTitleInput" placeholder="vd: Bot Bán Key & VietQR" />
+                </div>
+              </div>
+
+              <div class="field">
+                <label>Mô tả ngắn</label>
+                <input type="text" class="input" id="scriptDescInput" placeholder="Mô tả chức năng kịch bản..." />
+              </div>
+
+              <div>
+                <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;flex-wrap:wrap;gap:8px;">
+                  <span class="mono" style="font-size:11px;color:var(--text-secondary);">CHÈN NHANH SDK NỘI BỘ:</span>
+                  <div class="sdk-bar">
+                    <button type="button" class="sdk-chip" data-snippet="await reply('Xin chào ' + event.senderName);">reply()</button>
+                    <button type="button" class="sdk-chip" data-snippet="await api.sendPhoto(event.chatId, 'https://img.vietqr.io/image/970422-0123456789-compact.png', 'Quét mã thanh toán');">api.sendPhoto()</button>
+                    <button type="button" class="sdk-chip" data-snippet="const count = (await kv.get('hits')) || 0;&#10;await kv.set('hits', count + 1);">kv.get/set()</button>
+                    <button type="button" class="sdk-chip" data-snippet="const res = await fetch('https://wttr.in/Hanoi?format=j1');&#10;const data = await res.json();">fetch()</button>
+                    <button type="button" class="sdk-chip" data-snippet="const apiKey = env.GEMINI_API_KEY;">env</button>
+                  </div>
+                </div>
+
+                <div class="code-shell">
+                  <div class="line-gutter" id="lineGutter">1</div>
+                  <textarea class="code-area" id="scriptCodeArea" spellcheck="false" placeholder="// Viết mã JavaScript bất đồng bộ chạy trong vm.createContext..."></textarea>
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- TAB 2: VM SANDBOX TESTER -->
+        <section class="tab-pane" id="tab-tester">
+          <div class="ide-grid">
+            <div class="glass-card panel">
+              <div class="panel-head">
+                <div>
+                  <h2 class="panel-title">Tham số sự kiện giả lập</h2>
+                  <p class="panel-sub">POST /api/bots/:botId/test</p>
+                </div>
+              </div>
+
+              <div class="field">
+                <label>Tin nhắn giả lập (event.text)</label>
+                <input type="text" class="input" id="testText" value="/start" placeholder="Nhập nội dung tin nhắn..." />
+              </div>
+
+              <div class="form-grid">
+                <div class="field">
+                  <label>Loại chat (chatType)</label>
+                  <select class="select" id="testChatType">
+                    <option value="PRIVATE">PRIVATE</option>
+                    <option value="GROUP">GROUP</option>
+                  </select>
+                </div>
+                <div class="field">
+                  <label>Sender UID</label>
+                  <input type="text" class="input mono" id="testSenderId" value="user_test_8899" />
+                </div>
+              </div>
+
+              <div style="display:flex;gap:8px;flex-wrap:wrap;">
+                <button type="button" class="sdk-chip" id="fillOwnerUidBtn">Dùng OWNER_ADMIN_UID</button>
+                <button type="button" class="sdk-chip" id="fillScriptsCmdBtn">/scripts</button>
+              </div>
+
+              <div class="field">
+                <label>Chế độ chạy (dryRun)</label>
+                <select class="select" id="testDryRun">
+                  <option value="true">Dry Run (Chặn gửi thật ra Zalo, xem output)</option>
+                  <option value="false">Live Send (Gửi tin nhắn thật qua Zalo API)</option>
+                </select>
+              </div>
+
+              <button class="btn btn-primary" id="runTestBtn" style="justify-content:center;">
+                <i class="bi bi-play-fill"></i> Thực thi qua VM Sandbox
+              </button>
+            </div>
+
+            <div class="glass-card panel">
+              <div class="panel-head">
+                <div>
+                  <h2 class="panel-title">Kết quả Sandbox & Outbound Calls</h2>
+                  <p class="panel-sub">Hiển thị các hàm api.* / reply() mà script đã gọi</p>
+                </div>
+                <span class="badge badge-info mono" id="testDurationBadge">READY</span>
+              </div>
+              <pre class="console-out" id="testResultBox">// Bấm "Thực thi qua VM Sandbox" để kiểm tra kịch bản đang chọn...</pre>
+            </div>
+          </div>
+        </section>
+
+        <!-- TAB 3: KV STORE INSPECTOR -->
+        <section class="tab-pane" id="tab-kv">
+          <div class="glass-card panel">
+            <div class="panel-head">
+              <div>
+                <h2 class="panel-title">KV Store theo phạm vi (bot_id, script_id)</h2>
+                <p class="panel-sub">Dữ liệu JSONB tách biệt hoàn toàn giữa từng bộ kịch bản</p>
+              </div>
+              <div class="btn-group">
+                <input type="text" class="input" id="kvSearchInput" placeholder="Lọc theo key..." style="width:220px;" />
+                <button class="btn" id="reloadKvBtn"><i class="bi bi-arrow-clockwise"></i> Làm mới KV</button>
+              </div>
+            </div>
+
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Key (k)</th>
+                    <th>Value (JSONB)</th>
+                    <th>Cập nhật lúc</th>
+                    <th style="text-align:right;">Thao tác</th>
+                  </tr>
+                </thead>
+                <tbody id="kvTableBody"></tbody>
+              </table>
+            </div>
+          </div>
+        </section>
+
+        <!-- TAB 4: EXECUTION LOGS -->
+        <section class="tab-pane" id="tab-logs">
+          <div class="glass-card panel">
+            <div class="panel-head">
+              <div>
+                <h2 class="panel-title">Nhật ký chạy VM (execution_logs)</h2>
+                <p class="panel-sub">Tối đa 200 bản ghi gần nhất cho mỗi Bot</p>
+              </div>
+              <div class="btn-group">
+                <select class="select" id="logStatusFilter" style="width:160px;">
+                  <option value="ALL">Tất cả trạng thái</option>
+                  <option value="success">Success</option>
+                  <option value="error">Error</option>
+                  <option value="skipped">Skipped</option>
+                </select>
+                <input type="text" class="input" id="logSearchInput" placeholder="Tìm script, chi tiết lỗi..." style="width:240px;" />
+              </div>
+            </div>
+
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>ID</th>
+                    <th>Kịch bản</th>
+                    <th>Trạng thái</th>
+                    <th>Thời gian (ms)</th>
+                    <th>Chi tiết thực thi</th>
+                    <th>Thời điểm</th>
+                  </tr>
+                </thead>
+                <tbody id="logsTableBody"></tbody>
+              </table>
+            </div>
+          </div>
+        </section>
+
+        <!-- TAB 5: BOT SETTINGS & TOKENS -->
+        <section class="tab-pane" id="tab-settings">
+          <div class="glass-card panel" style="max-width:860px;">
+            <div class="panel-head">
+              <div>
+                <h2 class="panel-title">Cấu hình Bot & Biến môi trường (env_json)</h2>
+                <p class="panel-sub">POST /api/bots · Bảo vệ không cho xóa bot default</p>
+              </div>
+              <label style="display:flex;align-items:center;gap:10px;font-size:13px;font-weight:500;">
+                <span>Kích hoạt Bot</span>
+                <span class="switch">
+                  <input type="checkbox" id="botEnabledCheckbox" checked />
+                  <span class="slider"></span>
+                </span>
+              </label>
+            </div>
+
+            <div class="form-grid">
+              <div class="field">
+                <label>Bot ID (Primary Key)</label>
+                <input type="text" class="input mono" id="cfgBotId" readonly />
+              </div>
+              <div class="field">
+                <label>Tên hiển thị Bot</label>
+                <input type="text" class="input" id="cfgBotName" />
+              </div>
+            </div>
+
+            <div class="form-grid">
+              <div class="field">
+                <label>Zalo Bot Token (Nhấp đúp để ẩn/hiện)</label>
+                <input type="password" class="input mono" id="cfgBotToken" placeholder="Nhập token từ Zalo Bot Platform..." ondblclick="this.type = this.type === 'password' ? 'text' : 'password'" title="Nhấp đúp để ẩn/hiện Token" />
+              </div>
+              <div class="field">
+                <label>Webhook Secret Token (SHA-256 Verified)</label>
+                <input type="text" class="input mono" id="cfgSecretToken" placeholder="x-bot-api-secret-token..." />
+              </div>
+            </div>
+
+            <div class="field">
+              <label>Biến môi trường riêng (env_json — truy cập qua biến env trong script)</label>
+              <textarea class="textarea mono" id="cfgEnvJson" rows="6" placeholder='{"GEMINI_API_KEY": "", "BANK_BIN": "970422", "ACCOUNT_NO": ""}'></textarea>
+            </div>
+
+            <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;">
+              <button class="btn btn-danger" id="deleteBotBtn"><i class="bi bi-trash"></i> Xóa Bot này</button>
+              <button class="btn btn-primary" id="saveBotConfigBtn"><i class="bi bi-check2-circle"></i> Lưu cấu hình Bot</button>
+            </div>
+          </div>
+        </section>
+      </main>
+    </div>
+  </div>
+
+  <!-- Modal: Create New Bot -->
+  <div class="modal-backdrop" id="newBotModal" role="dialog" aria-modal="true">
+    <div class="modal-card">
+      <div class="panel-head">
+        <h3 class="panel-title">Thêm Bot Zalo mới</h3>
+        <button class="icon-btn" data-close-modal="newBotModal"><i class="bi bi-x-lg"></i></button>
+      </div>
+      <div class="field">
+        <label>Bot ID (không dấu, viết liền)</label>
+        <input type="text" class="input mono" id="newBotId" placeholder="vd: shop_key_01" />
+      </div>
+      <div class="field">
+        <label>Tên Bot</label>
+        <input type="text" class="input" id="newBotName" placeholder="vd: Bot Bán Key Tự Động" />
+      </div>
+      <div class="field">
+        <label>Zalo Bot Token</label>
+        <input type="text" class="input mono" id="newBotToken" placeholder="123456:ABC-DEF..." />
+      </div>
+      <div class="field">
+        <label>Secret Token (x-bot-api-secret-token)</label>
+        <input type="text" class="input mono" id="newBotSecret" placeholder="Chuỗi bí mật xác thực Webhook..." />
+      </div>
+      <div style="display:flex;justify-content:flex-end;gap:8px;">
+        <button class="btn" data-close-modal="newBotModal">Hủy</button>
+        <button class="btn btn-primary" id="createBotSubmitBtn">Tạo Bot</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal: Admin Key Auth -->
+  <div class="modal-backdrop" id="authModal" role="dialog" aria-modal="true">
+    <div class="modal-card">
+      <div class="panel-head">
+        <h3 class="panel-title">Xác thực Quản trị (x-admin-key)</h3>
+        <button class="icon-btn" data-close-modal="authModal"><i class="bi bi-x-lg"></i></button>
+      </div>
+      <p class="panel-sub">Nhập khóa <code>ADMIN_PASS</code> (mặc định <code>admin123</code> nếu chưa đặt ENV) để kết nối với server.</p>
+      <div class="field">
+        <label>ADMIN_PASS</label>
+        <input type="password" class="input mono" id="adminKeyInput" placeholder="Nhập ADMIN_PASS..." />
+      </div>
+      <div style="display:flex;justify-content:flex-end;gap:8px;">
+        <button class="btn" data-close-modal="authModal">Đóng</button>
+        <button class="btn btn-primary" id="saveAdminKeyBtn">Lưu & Kết nối</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal: Restore JSON -->
+  <div class="modal-backdrop" id="restoreModal" role="dialog" aria-modal="true">
+    <div class="modal-card">
+      <div class="panel-head">
+        <h3 class="panel-title">Khôi phục dữ liệu (POST /api/restore)</h3>
+        <button class="icon-btn" data-close-modal="restoreModal"><i class="bi bi-x-lg"></i></button>
+      </div>
+      <div class="field">
+        <label>Dán nội dung JSON Backup</label>
+        <textarea class="textarea mono" id="restoreJsonArea" rows="7" placeholder='{"bots": [...], "scripts": [...], "kv_store": [...]}'></textarea>
+      </div>
+      <div style="display:flex;justify-content:flex-end;gap:8px;">
+        <button class="btn" data-close-modal="restoreModal">Hủy</button>
+        <button class="btn btn-primary" id="submitRestoreBtn">Khôi phục ngay</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="toast-stack" id="toastStack" aria-live="polite"></div>
+
+  <script>
+    const FALLBACK_DB = {
+      storageMode: 'JSON Local (data/bot_manager.json)',
+      bots: [
+        {
+          id: 'default',
+          name: 'Bot Mặc Định (Default)',
+          bot_token: '',
+          secret_token: 'sec_zalo_demo',
+          active_script_id: 'starter_assistant',
+          enabled: true,
+          env_json: { GEMINI_API_KEY: '', BANK_BIN: '970422', ACCOUNT_NO: '0123456789' }
+        }
+      ],
+      scripts: [
+        {
+          id: 'starter_assistant',
+          bot_id: 'default',
+          title: 'Trợ lý Đa Năng (VietQR + Thời tiết + KV)',
+          description: 'Kịch bản khởi tạo mặc định kiểm thử đầy đủ SDK nội bộ',
+          version: 1,
+          updated_at: '2026-12-13 10:00:00',
+          code: `await reply('Xin chào ' + event.senderName);`
+        }
+      ],
+      kv: [],
+      logs: []
+    };
+
+    const appState = {
+      adminKey: localStorage.getItem('zbr-admin-key') || '',
+      offlineMode: false,
+      storageMode: 'PostgreSQL (pg.Pool)',
+      bots: [],
+      scripts: [],
+      logs: [],
+      kvItems: [],
+      selectedBotId: 'default',
+      selectedScriptId: ''
+    };
+
+    function escapeHTML(str) {
+      return String(str ?? '').replace(/[&<>"']/g, (ch) => ({
+        '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+      }[ch]));
+    }
+
+    function showToast(msg, isError = false) {
+      const stack = document.getElementById('toastStack');
+      const el = document.createElement('div');
+      el.className = 'toast';
+      const icon = isError ? 'bi-exclamation-triangle-fill' : 'bi-check-circle-fill';
+      const color = isError ? 'var(--danger)' : 'var(--accent)';
+      el.innerHTML = `<i class="bi ${icon}" style="color:${color};"></i><span>${escapeHTML(msg)}</span>`;
+      stack.appendChild(el);
+      setTimeout(() => {
+        el.style.opacity = '0';
+        el.style.transform = 'translateY(6px)';
+        el.style.transition = 'all 0.2s ease';
+        setTimeout(() => el.remove(), 220);
+      }, 2800);
+    }
+
+    async function apiRequest(url, options = {}) {
+      const headers = {
+        'Content-Type': 'application/json',
+        'x-admin-key': appState.adminKey,
+        ...(options.headers || {})
+      };
+      try {
+        const res = await fetch(url, { ...options, headers });
+        if (res.status === 401) {
+          document.getElementById('authModal').classList.add('open');
+          throw new Error('401 Unauthorized — Vui lòng nhập ADMIN_PASS');
+        }
+        if (!res.ok) {
+          const errData = await res.json().catch(() => ({}));
+          throw new Error(errData.error || `HTTP ${res.status}`);
+        }
+        appState.offlineMode = false;
+        return await res.json();
+      } catch (err) {
+        if (err.message.includes('401') || err.message.includes('HTTP ')) throw err;
+        appState.offlineMode = true;
+        return handleOfflineFallback(url, options);
+      }
+    }
+
+    function handleOfflineFallback(url, options) {
+      const method = (options.method || 'GET').toUpperCase();
+      const body = options.body ? JSON.parse(options.body) : null;
+
+      if (url.startsWith('/api/overview')) {
+        return {
+          storageMode: FALLBACK_DB.storageMode,
+          bots: FALLBACK_DB.bots,
+          scripts: FALLBACK_DB.scripts.filter((s) => s.bot_id === appState.selectedBotId),
+          logs: FALLBACK_DB.logs.filter((l) => l.bot_id === appState.selectedBotId)
+        };
+      }
+      if (url === '/api/bots' && method === 'POST') {
+        const idx = FALLBACK_DB.bots.findIndex((b) => b.id === body.id);
+        if (idx >= 0) FALLBACK_DB.bots[idx] = { ...FALLBACK_DB.bots[idx], ...body };
+        else FALLBACK_DB.bots.push({ ...body, active_script_id: '' });
+        return { ok: true };
+      }
+      if (url.startsWith('/api/bots/') && method === 'DELETE') {
+        const id = url.split('/').pop();
+        if (id === 'default') throw new Error('Không được phép xóa bot default');
+        FALLBACK_DB.bots = FALLBACK_DB.bots.filter((b) => b.id !== id);
+        return { ok: true };
+      }
+      if (url.endsWith('/zalo-sync')) {
+        return { ok: true, botInfo: { status: 'PREVIEW_MODE' } };
+      }
+      if (url === '/api/scripts' && method === 'POST') {
+        const idx = FALLBACK_DB.scripts.findIndex((s) => s.id === body.id);
+        const nextVer = idx >= 0 ? (FALLBACK_DB.scripts[idx].version || 1) + 1 : 1;
+        const rec = { ...body, version: nextVer, updated_at: new Date().toISOString().replace('T', ' ').slice(0, 19) };
+        if (idx >= 0) FALLBACK_DB.scripts[idx] = rec;
+        else FALLBACK_DB.scripts.unshift(rec);
+        return { ok: true, script: rec };
+      }
+      if (url.startsWith('/api/scripts/') && method === 'DELETE') {
+        const id = url.split('/').pop();
+        FALLBACK_DB.scripts = FALLBACK_DB.scripts.filter((s) => s.id !== id);
+        FALLBACK_DB.bots.forEach((b) => { if (b.active_script_id === id) b.active_script_id = ''; });
+        return { ok: true };
+      }
+      if (url.endsWith('/activate')) {
+        const botId = url.split('/')[3];
+        const bot = FALLBACK_DB.bots.find((b) => b.id === botId);
+        if (bot) bot.active_script_id = body.scriptId;
+        return { ok: true };
+      }
+      if (url.endsWith('/test')) {
+        return {
+          ok: true,
+          dryRun: body.dryRun,
+          duration_ms: 12,
+          outboundCalls: [
+            { method: 'sendMessage', payload: { chat_id: body.senderId, text: `[Preview DryRun] "${body.text}"` } }
+          ]
+        };
+      }
+      if (url.startsWith('/api/kv/') && method === 'GET') {
+        const [, , , bId, sId] = url.split('/');
+        return { items: FALLBACK_DB.kv.filter((item) => item.bot_id === bId && item.script_id === sId) };
+      }
+      if (url.startsWith('/api/kv/') && method === 'DELETE') {
+        const parts = url.split('/');
+        const key = decodeURIComponent(parts[5]);
+        FALLBACK_DB.kv = FALLBACK_DB.kv.filter((item) => !(item.bot_id === parts[3] && item.script_id === parts[4] && item.k === key));
+        return { ok: true };
+      }
+      if (url === '/api/backup') return FALLBACK_DB;
+      return { ok: true };
+    }
+
+    /* Theme & Sidebar */
+    const themeIcon = document.getElementById('themeIcon');
+    function syncThemeIcon() {
+      themeIcon.className = document.documentElement.getAttribute('data-theme') === 'dark' ? 'bi bi-sun' : 'bi bi-moon-stars';
+    }
+    syncThemeIcon();
+
+    document.getElementById('themeToggle').addEventListener('click', () => {
+      const next = document.documentElement.getAttribute('data-theme') === 'dark' ? 'light' : 'dark';
+      document.documentElement.setAttribute('data-theme', next);
+      localStorage.setItem('zbr-theme', next);
+      syncThemeIcon();
+    });
+
+    if (localStorage.getItem('zbr-sidebar') === 'collapsed' && window.innerWidth >= 1024) {
+      document.body.classList.add('sidebar-collapsed');
+    }
+    document.getElementById('sidebarToggle').addEventListener('click', () => {
+      if (window.innerWidth < 1024) {
+        document.body.classList.toggle('drawer-open');
+      } else {
+        const collapsed = document.body.classList.toggle('sidebar-collapsed');
+        localStorage.setItem('zbr-sidebar', collapsed ? 'collapsed' : 'expanded');
+      }
+    });
+    document.getElementById('drawerBackdrop').addEventListener('click', () => document.body.classList.remove('drawer-open'));
+
+    /* Tabs */
+    document.querySelectorAll('.tab-btn').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        document.querySelectorAll('.tab-btn').forEach((b) => b.classList.remove('active'));
+        document.querySelectorAll('.tab-pane').forEach((p) => p.classList.remove('active'));
+        btn.classList.add('active');
+        document.getElementById(`tab-${btn.dataset.tab}`).classList.add('active');
+        if (btn.dataset.tab === 'kv') loadKvStore();
+      });
+    });
+
+    /* Code Editor Line Numbers & Tab Key */
+    const codeArea = document.getElementById('scriptCodeArea');
+    const lineGutter = document.getElementById('lineGutter');
+    function updateLineNumbers() {
+      const count = codeArea.value.split('\n').length;
+      lineGutter.innerHTML = Array.from({ length: count }, (_, i) => i + 1).join('<br>');
+    }
+    codeArea.addEventListener('input', updateLineNumbers);
+    codeArea.addEventListener('scroll', () => { lineGutter.scrollTop = codeArea.scrollTop; });
+    codeArea.addEventListener('keydown', (e) => {
+      if (e.key === 'Tab') {
+        e.preventDefault();
+        const start = codeArea.selectionStart;
+        const end = codeArea.selectionEnd;
+        codeArea.value = codeArea.value.substring(0, start) + '  ' + codeArea.value.substring(end);
+        codeArea.selectionStart = codeArea.selectionEnd = start + 2;
+        updateLineNumbers();
+      }
+    });
+
+    document.querySelectorAll('[data-snippet]').forEach((chip) => {
+      chip.addEventListener('click', () => {
+        const start = codeArea.selectionStart;
+        const snippet = chip.dataset.snippet;
+        codeArea.value = codeArea.value.slice(0, start) + snippet + codeArea.value.slice(codeArea.selectionEnd);
+        codeArea.focus();
+        updateLineNumbers();
+      });
+    });
+
+    /* Load Overview & Render */
+    async function loadOverview() {
+      try {
+        const data = await apiRequest(`/api/overview?botId=${encodeURIComponent(appState.selectedBotId)}`);
+        appState.storageMode = data.storageMode || appState.storageMode;
+        appState.bots = data.bots || [];
+        appState.scripts = data.scripts || [];
+        appState.logs = data.logs || [];
+
+        if (!appState.bots.some((b) => b.id === appState.selectedBotId) && appState.bots.length) {
+          appState.selectedBotId = appState.bots[0].id;
+        }
+
+        renderAll();
+      } catch (err) {
+        showToast(err.message, true);
+      }
+    }
+
+    function getCurrentBot() {
+      return appState.bots.find((b) => b.id === appState.selectedBotId) || appState.bots[0];
+    }
+
+    function renderAll() {
+      const bot = getCurrentBot();
+      document.getElementById('storageModeLabel').textContent = appState.storageMode;
+      document.getElementById('connModeLabel').textContent = appState.offlineMode ? 'Preview Sandbox (Offline)' : 'Live Server Connected';
+
+      const botNav = document.getElementById('botNavList');
+      botNav.innerHTML = appState.bots.map((b) => `
+        <li>
+          <button class="nav-btn ${b.id === appState.selectedBotId ? 'active' : ''}" data-select-bot="${escapeHTML(b.id)}">
+            <span class="nav-btn-left">
+              <i class="bi bi-robot"></i>
+              <span class="nav-label">${escapeHTML(b.name)}</span>
+            </span>
+            <span class="dot-status ${b.enabled ? '' : 'off'}"></span>
+          </button>
+        </li>
+      `).join('');
+
+      if (!bot) return;
+
+      document.getElementById('currentBotName').textContent = bot.name;
+      document.getElementById('currentBotIdBadge').textContent = bot.id;
+      const stateBadge = document.getElementById('currentBotStateBadge');
+      stateBadge.textContent = bot.enabled ? 'ENABLED' : 'DISABLED';
+      stateBadge.className = `badge ${bot.enabled ? 'badge-up' : 'badge-down'}`;
+
+      const hookPath = bot.id === 'default' ? '/webhook' : `/webhook/${bot.id}`;
+      document.getElementById('webhookEndpointPreview').textContent = `POST ${hookPath} · SHA-256 timingSafeEqual · Deduplication 500 IDs / 10m`;
+
+      const activeScript = appState.scripts.find((s) => s.id === bot.active_script_id);
+      document.getElementById('kpiActiveScript').textContent = activeScript ? activeScript.title : 'Chưa bật script';
+      document.getElementById('kpiScriptCount').textContent = String(appState.scripts.length);
+      document.getElementById('kpiLogCount').textContent = `${appState.logs.length} / 200`;
+
+      document.getElementById('cfgBotId').value = bot.id;
+      document.getElementById('cfgBotName').value = bot.name;
+      document.getElementById('cfgBotToken').value = bot.bot_token || '';
+      document.getElementById('cfgSecretToken').value = bot.secret_token || '';
+      document.getElementById('botEnabledCheckbox').checked = Boolean(bot.enabled);
+      document.getElementById('cfgEnvJson').value = JSON.stringify(bot.env_json || {}, null, 2);
+      document.getElementById('deleteBotBtn').disabled = bot.id === 'default';
+
+      if (!appState.scripts.some((s) => s.id === appState.selectedScriptId)) {
+        appState.selectedScriptId = bot.active_script_id || (appState.scripts[0]?.id || '');
+      }
+      renderScripts(bot);
+      renderLogs();
+    }
+
+    function renderScripts(bot) {
+      const listEl = document.getElementById('scriptList');
+      if (!appState.scripts.length) {
+        listEl.innerHTML = `<div class="panel-sub">Bot này chưa có kịch bản nào. Bấm "Tạo Script mới".</div>`;
+      } else {
+        listEl.innerHTML = appState.scripts.map((s) => {
+          const isRunning = s.id === bot.active_script_id;
+          const isSelected = s.id === appState.selectedScriptId;
+          return `
+            <div class="script-card ${isSelected ? 'selected' : ''}" data-select-script="${escapeHTML(s.id)}">
+              <div class="script-card-top">
+                <span class="script-name">${escapeHTML(s.title)}</span>
+                ${isRunning ? '<span class="badge badge-up">[ĐANG BẬT]</span>' : `<span class="mono" style="font-size:11px;color:var(--text-muted);">v${escapeHTML(s.version || 1)}</span>`}
+              </div>
+              <div class="script-desc">${escapeHTML(s.description || 'Không có mô tả')}</div>
+              <div class="mono" style="font-size:11px;color:var(--accent);">ID: ${escapeHTML(s.id)}</div>
+            </div>
+          `;
+        }).join('');
+      }
+
+      const currentScript = appState.scripts.find((s) => s.id === appState.selectedScriptId);
+      if (currentScript) {
+        document.getElementById('editorHeading').textContent = currentScript.title;
+        document.getElementById('editorVersionMeta').textContent = `Version v${currentScript.version || 1} · Cập nhật: ${currentScript.updated_at || 'Vừa xong'}`;
+        document.getElementById('scriptIdInput').value = currentScript.id;
+        document.getElementById('scriptTitleInput').value = currentScript.title;
+        document.getElementById('scriptDescInput').value = currentScript.description || '';
+        codeArea.value = currentScript.code || '';
+      } else {
+        document.getElementById('editorHeading').textContent = 'Kịch bản mới';
+        document.getElementById('editorVersionMeta').textContent = 'Bản nháp chưa lưu';
+        document.getElementById('scriptIdInput').value = '';
+        document.getElementById('scriptTitleInput').value = '';
+        document.getElementById('scriptDescInput').value = '';
+        codeArea.value = `// Trả lời tin nhắn Zalo trong VM Sandbox\nawait reply('Xin chào ' + event.senderName);\n`;
+      }
+      updateLineNumbers();
+    }
+
+    function renderLogs() {
+      const statusFilter = document.getElementById('logStatusFilter').value;
+      const q = document.getElementById('logSearchInput').value.trim().toLowerCase();
+      const rows = appState.logs.filter((l) => {
+        const okStatus = statusFilter === 'ALL' || l.status === statusFilter;
+        const okQuery = !q || (l.script_title || '').toLowerCase().includes(q) || (l.detail || '').toLowerCase().includes(q);
+        return okStatus && okQuery;
+      });
+
+      const tbody = document.getElementById('logsTableBody');
+      if (!rows.length) {
+        tbody.innerHTML = `<tr><td colspan="6" style="text-align:center;color:var(--text-muted);padding:24px;">Không có bản ghi thực thi phù hợp.</td></tr>`;
+        return;
+      }
+      tbody.innerHTML = rows.map((l) => {
+        const badgeCls = l.status === 'success' ? 'badge-up' : l.status === 'error' ? 'badge-down' : 'badge-warn';
+        return `
+          <tr>
+            <td class="mono tabular">#${escapeHTML(l.id)}</td>
+            <td style="font-weight:500;">${escapeHTML(l.script_title || l.script_id || 'System')}</td>
+            <td><span class="badge ${badgeCls}">${escapeHTML(l.status)}</span></td>
+            <td class="mono tabular">${escapeHTML(l.duration_ms)} ms</td>
+            <td class="mono" style="font-size:12px;color:var(--text-secondary);">${escapeHTML(l.detail)}</td>
+            <td class="mono tabular" style="font-size:11.5px;color:var(--text-muted);">${escapeHTML(l.created_at)}</td>
+          </tr>
+        `;
+      }).join('');
+    }
+
+    async function loadKvStore() {
+      const botId = appState.selectedBotId;
+      const scriptId = appState.selectedScriptId;
+      const tbody = document.getElementById('kvTableBody');
+      if (!scriptId || scriptId === '__new__') {
+        tbody.innerHTML = `<tr><td colspan="4" style="text-align:center;color:var(--text-muted);padding:24px;">Chọn một kịch bản đã lưu để xem dữ liệu KV Store tương ứng.</td></tr>`;
+        return;
+      }
+      const data = await apiRequest(`/api/kv/${encodeURIComponent(botId)}/${encodeURIComponent(scriptId)}`);
+      appState.kvItems = data.items || [];
+      renderKvTable();
+    }
+
+    function renderKvTable() {
+      const q = document.getElementById('kvSearchInput').value.trim().toLowerCase();
+      const items = appState.kvItems.filter((item) => !q || item.k.toLowerCase().includes(q));
+      const tbody = document.getElementById('kvTableBody');
+      if (!items.length) {
+        tbody.innerHTML = `<tr><td colspan="4" style="text-align:center;color:var(--text-muted);padding:24px;">Chưa có khóa dữ liệu nào trong phạm vi (${escapeHTML(appState.selectedBotId)}, ${escapeHTML(appState.selectedScriptId)}).</td></tr>`;
+        return;
+      }
+      tbody.innerHTML = items.map((item) => `
+        <tr>
+          <td class="mono" style="color:var(--accent);font-weight:600;">${escapeHTML(item.k)}</td>
+          <td class="mono" style="font-size:12px;">${escapeHTML(JSON.stringify(item.v))}</td>
+          <td class="mono tabular" style="font-size:11.5px;color:var(--text-muted);">${escapeHTML(item.updated_at || '')}</td>
+          <td style="text-align:right;">
+            <button class="btn btn-danger" style="height:28px;padding:0 10px;font-size:12px;" data-del-kv="${escapeHTML(item.k)}">Xóa Key</button>
+          </td>
+        </tr>
+      `).join('');
+    }
+
+    /* Event Listeners */
+    document.getElementById('botNavList').addEventListener('click', (e) => {
+      const btn = e.target.closest('[data-select-bot]');
+      if (!btn) return;
+      appState.selectedBotId = btn.dataset.selectBot;
+      appState.selectedScriptId = '';
+      document.body.classList.remove('drawer-open');
+      loadOverview();
+    });
+
+    document.getElementById('scriptList').addEventListener('click', (e) => {
+      const card = e.target.closest('[data-select-script]');
+      if (!card) return;
+      appState.selectedScriptId = card.dataset.selectScript;
+      renderScripts(getCurrentBot());
+    });
+
+    document.getElementById('newScriptBtn').addEventListener('click', () => {
+      appState.selectedScriptId = '__new__';
+      document.getElementById('editorHeading').textContent = 'Tạo kịch bản mới';
+      document.getElementById('editorVersionMeta').textContent = 'Bản nháp mới (Version 1 khi lưu)';
+      document.getElementById('scriptIdInput').value = `script_${Date.now().toString().slice(-4)}`;
+      document.getElementById('scriptTitleInput').value = '';
+      document.getElementById('scriptDescInput').value = '';
+      codeArea.value = `// Xử lý sự kiện từ Zalo Bot Platform\nconst msg = (event.text || '').trim();\nawait reply(\`Bot nhận được: \${msg}\`);\n`;
+      updateLineNumbers();
+    });
+
+    document.getElementById('saveScriptBtn').addEventListener('click', async () => {
+      const id = document.getElementById('scriptIdInput').value.trim();
+      const title = document.getElementById('scriptTitleInput').value.trim();
+      const description = document.getElementById('scriptDescInput').value.trim();
+      const code = codeArea.value;
+      if (!id || !title) return showToast('Vui lòng nhập đầy đủ Script ID và Tiêu đề!', true);
+
+      try {
+        await apiRequest('/api/scripts', {
+          method: 'POST',
+          body: JSON.stringify({ id, bot_id: appState.selectedBotId, title, description, code })
+        });
+        appState.selectedScriptId = id;
+        showToast(`Đã lưu kịch bản "${title}"`);
+        await loadOverview();
+      } catch (err) {
+        showToast(err.message, true);
+      }
+    });
+
+    document.getElementById('activateScriptBtn').addEventListener('click', async () => {
+      const scriptId = document.getElementById('scriptIdInput').value.trim();
+      if (!scriptId) return showToast('Hãy lưu hoặc chọn một kịch bản trước khi kích hoạt!', true);
+      try {
+        await apiRequest(`/api/bots/${encodeURIComponent(appState.selectedBotId)}/activate`, {
+          method: 'POST',
+          body: JSON.stringify({ scriptId })
+        });
+        showToast(`Đã kích hoạt nóng kịch bản: ${scriptId}`);
+        await loadOverview();
+      } catch (err) {
+        showToast(err.message, true);
+      }
+    });
+
+    document.getElementById('deleteScriptBtn').addEventListener('click', async () => {
+      const scriptId = document.getElementById('scriptIdInput').value.trim();
+      if (!scriptId || scriptId === '__new__') return;
+      try {
+        await apiRequest(`/api/scripts/${encodeURIComponent(scriptId)}`, { method: 'DELETE' });
+        appState.selectedScriptId = '';
+        showToast(`Đã xóa kịch bản ${scriptId}`);
+        await loadOverview();
+      } catch (err) {
+        showToast(err.message, true);
+      }
+    });
+
+    /* VM Sandbox Test */
+    document.getElementById('fillOwnerUidBtn').addEventListener('click', () => {
+      document.getElementById('testSenderId').value = 'fddd835f9800715e2811';
+    });
+    document.getElementById('fillScriptsCmdBtn').addEventListener('click', () => {
+      document.getElementById('testText').value = '/scripts';
+    });
+
+    document.getElementById('runTestBtn').addEventListener('click', async () => {
+      const badge = document.getElementById('testDurationBadge');
+      const box = document.getElementById('testResultBox');
+      badge.textContent = 'RUNNING...';
+      const targetScriptId = appState.selectedScriptId && appState.selectedScriptId !== '__new__' ? appState.selectedScriptId : '';
+      try {
+        const res = await apiRequest(`/api/bots/${encodeURIComponent(appState.selectedBotId)}/test`, {
+          method: 'POST',
+          body: JSON.stringify({
+            scriptId: targetScriptId,
+            text: document.getElementById('testText').value,
+            chatType: document.getElementById('testChatType').value,
+            senderId: document.getElementById('testSenderId').value,
+            dryRun: document.getElementById('testDryRun').value === 'true'
+          })
+        });
+        badge.textContent = `${res.duration_ms ?? 0} ms`;
+        box.textContent = JSON.stringify(res, null, 2);
+        showToast('Chạy thử VM Sandbox hoàn tất');
+        await loadOverview();
+      } catch (err) {
+        badge.textContent = 'ERROR';
+        box.textContent = `Lỗi thực thi: ${err.message}`;
+        showToast(err.message, true);
+      }
+    });
+
+    /* KV Store Actions */
+    document.getElementById('reloadKvBtn').addEventListener('click', loadKvStore);
+    document.getElementById('kvSearchInput').addEventListener('input', renderKvTable);
+    document.getElementById('kvTableBody').addEventListener('click', async (e) => {
+      const btn = e.target.closest('[data-del-kv]');
+      if (!btn) return;
+      const key = btn.dataset.delKv;
+      await apiRequest(`/api/kv/${encodeURIComponent(appState.selectedBotId)}/${encodeURIComponent(appState.selectedScriptId)}/${encodeURIComponent(key)}`, {
+        method: 'DELETE'
+      });
+      showToast(`Đã xóa key "${key}"`);
+      loadKvStore();
+    });
+
+    /* Logs Filter */
+    document.getElementById('logStatusFilter').addEventListener('change', renderLogs);
+    document.getElementById('logSearchInput').addEventListener('input', renderLogs);
+
+    /* Save / Delete Bot Config */
+    document.getElementById('saveBotConfigBtn').addEventListener('click', async () => {
+      let parsedEnv = {};
+      try {
+        parsedEnv = JSON.parse(document.getElementById('cfgEnvJson').value || '{}');
+      } catch {
+        return showToast('Cú pháp env_json không hợp lệ (phải là JSON chuẩn)!', true);
+      }
+      try {
+        await apiRequest('/api/bots', {
+          method: 'POST',
+          body: JSON.stringify({
+            id: document.getElementById('cfgBotId').value,
+            name: document.getElementById('cfgBotName').value.trim(),
+            bot_token: document.getElementById('cfgBotToken').value.trim(),
+            secret_token: document.getElementById('cfgSecretToken').value.trim(),
+            enabled: document.getElementById('botEnabledCheckbox').checked,
+            env_json: parsedEnv
+          })
+        });
+        showToast('Đã lưu cấu hình Bot');
+        await loadOverview();
+      } catch (err) {
+        showToast(err.message, true);
+      }
+    });
+
+    document.getElementById('deleteBotBtn').addEventListener('click', async () => {
+      const id = appState.selectedBotId;
+      if (id === 'default') return showToast('Không thể xóa Bot mặc định (default)!', true);
+      if (!window.confirm(`Xác nhận xóa Bot "${id}" và toàn bộ scripts/kv liên quan?`)) return;
+      try {
+        await apiRequest(`/api/bots/${encodeURIComponent(id)}`, { method: 'DELETE' });
+        appState.selectedBotId = 'default';
+        showToast(`Đã xóa Bot ${id}`);
+        await loadOverview();
+      } catch (err) {
+        showToast(err.message, true);
+      }
+    });
+
+    /* Zalo Sync & Copy Webhook */
+    document.getElementById('zaloSyncBtn').addEventListener('click', async () => {
+      try {
+        const res = await apiRequest(`/api/bots/${encodeURIComponent(appState.selectedBotId)}/zalo-sync`, { method: 'POST' });
+        showToast(`Zalo Sync thành công: ${JSON.stringify(res.botInfo || 'OK')}`);
+      } catch (err) {
+        showToast(err.message, true);
+      }
+    });
+
+    document.getElementById('copyWebhookUrlBtn').addEventListener('click', () => {
+      const path = appState.selectedBotId === 'default' ? '/webhook' : `/webhook/${appState.selectedBotId}`;
+      const fullUrl = `${window.location.origin}${path}`;
+      navigator.clipboard?.writeText(fullUrl);
+      showToast(`Đã sao chép: ${fullUrl}`);
+    });
+
+    /* Modals: New Bot, Auth, Backup/Restore */
+    document.querySelectorAll('[data-close-modal]').forEach((btn) => {
+      btn.addEventListener('click', () => document.getElementById(btn.dataset.closeModal).classList.remove('open'));
+    });
+
+    document.getElementById('newBotSidebarBtn').addEventListener('click', () => {
+      document.getElementById('newBotModal').classList.add('open');
+    });
+
+    document.getElementById('createBotSubmitBtn').addEventListener('click', async () => {
+      const id = document.getElementById('newBotId').value.trim();
+      const name = document.getElementById('newBotName').value.trim();
+      if (!id || !name) return showToast('Nhập đủ Bot ID và Tên Bot!', true);
+      await apiRequest('/api/bots', {
+        method: 'POST',
+        body: JSON.stringify({
+          id,
+          name,
+          bot_token: document.getElementById('newBotToken').value.trim(),
+          secret_token: document.getElementById('newBotSecret').value.trim(),
+          enabled: true,
+          env_json: {}
+        })
+      });
+      document.getElementById('newBotModal').classList.remove('open');
+      appState.selectedBotId = id;
+      showToast(`Đã tạo Bot ${name}`);
+      await loadOverview();
+    });
+
+    document.getElementById('openAuthBtn').addEventListener('click', () => {
+      document.getElementById('adminKeyInput').value = appState.adminKey;
+      document.getElementById('authModal').classList.add('open');
+    });
+
+    document.getElementById('saveAdminKeyBtn').addEventListener('click', async () => {
+      appState.adminKey = document.getElementById('adminKeyInput').value.trim();
+      localStorage.setItem('zbr-admin-key', appState.adminKey);
+      document.getElementById('authModal').classList.remove('open');
+      await loadOverview();
+      showToast('Đã cập nhật x-admin-key');
+    });
+
+    document.getElementById('adminKeyInput').addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') document.getElementById('saveAdminKeyBtn').click();
+    });
+
+    document.getElementById('backupBtn').addEventListener('click', async () => {
+      const data = await apiRequest('/api/backup');
+      const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `zalo-bot-backup-${new Date().toISOString().slice(0, 10)}.json`;
+      a.click();
+      URL.revokeObjectURL(url);
+      showToast('Đã tải xuống bản sao lưu JSON');
+    });
+
+    document.getElementById('openRestoreBtn').addEventListener('click', () => {
+      document.getElementById('restoreModal').classList.add('open');
+    });
+
+    document.getElementById('submitRestoreBtn').addEventListener('click', async () => {
+      try {
+        const payload = JSON.parse(document.getElementById('restoreJsonArea').value);
+        await apiRequest('/api/restore', { method: 'POST', body: JSON.stringify(payload) });
+        document.getElementById('restoreModal').classList.remove('open');
+        showToast('Khôi phục dữ liệu thành công');
+        await loadOverview();
+      } catch (err) {
+        showToast(`Lỗi dữ liệu Restore: ${err.message}`, true);
+      }
+    });
+
+    document.getElementById('refreshOverviewBtn').addEventListener('click', loadOverview);
+
+    loadOverview();
+  </script>
+</body>
+</html>
