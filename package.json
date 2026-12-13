@@ -1,18 +1,16 @@
 {
-  "name": "zalo-bot-render-controller",
-  "version": "1.0.0",
-  "description": "Multi-Bot & Multi-Script Event-Driven Zalo Bot Runner (PostgreSQL / Local JSON + VM Sandbox)",
+  "name": "zalo-bot-vm-runner",
+  "version": "2.0.0",
+  "description": "Multi-Bot & Multi-Script Event-Driven Runner for Zalo Bot Platform",
   "main": "server.js",
-  "scripts": {
-    "start": "node server.js",
-    "test": "node --test"
-  },
   "engines": {
     "node": ">=20.0.0"
   },
+  "scripts": {
+    "start": "node server.js"
+  },
   "dependencies": {
     "express": "^4.21.2",
-    "pg": "^8.13.1",
-    "sharp": "^0.35.6"
+    "pg": "^8.13.1"
   }
 }
