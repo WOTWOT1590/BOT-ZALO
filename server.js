@@ -6,7 +6,12 @@ const vm = require('node:vm');
 const crypto = require('node:crypto');
 const express = require('express');
 const { Pool } = require('pg');
-const sharp = require('sharp');
+let sharp = null;
+try {
+  sharp = require('sharp');
+} catch {
+  sharp = null;
+}
 
 // ============================================================================
 // 1. CẤU HÌNH MÔI TRƯỜNG & HẰNG SỐ
@@ -701,7 +706,7 @@ async function callZaloMultipartFromUrl(token, method, fields, fileField, fileUr
   let fileName = defaultFileName;
 
   const headText = finalBuf.subarray(0, 200).toString('utf8').trimStart();
-  if (contentType.includes('svg') || headText.startsWith('<svg') || headText.startsWith('<?xml')) {
+  if (sharp && (contentType.includes('svg') || headText.startsWith('<svg') || headText.startsWith('<?xml'))) {
     finalBuf = await sharp(finalBuf).png().toBuffer();
     contentType = 'image/png';
     fileName = 'qr.png';
