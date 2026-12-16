@@ -374,7 +374,10 @@ function createJsonStorage() {
 }
 
 function createPgStorage(connectionString) {
-  const useSsl = process.env.DATABASE_SSL === 'false' ? false : { rejectUnauthorized: false };
+  const isLocalDb = /@(localhost|127\.0\.0\.1)(:|\/|$)/i.test(connectionString);
+  const useSsl = isLocalDb && process.env.DATABASE_SSL !== 'true'
+    ? false
+    : { rejectUnauthorized: false };
   const pool = new Pool({
     connectionString,
     ssl: useSsl,
