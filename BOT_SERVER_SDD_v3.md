@@ -8,7 +8,7 @@ Server hoạt động theo kiến trúc Multi-Bot & Multi-Script Event-Driven Ru
 2. Server nạp khóa quản trị ADMIN_PASS, UID Admin gốc OWNER_ADMIN_UID (fddd835f9800715e2811) và mở cổng HTTP Express (PORT).
 
 #### Giai đoạn 2: Tiếp nhận Webhook & Kiểm tra bảo mật
-1. Zalo Bot Platform gửi yêu cầu HTTP POST /webhook/:botId (hoặc /webhook cho bot default) kèm payload JSON khi có tin nhắn hoặc @mention.
+1. Zalo Bot Platform gửi yêu cầu HTTP POST /webhook kèm payload JSON khi có tin nhắn hoặc @mention.
 2. Xác thực nguồn gửi: đối chiếu header x-bot-api-secret-token với secret_token của bot qua hàm băm SHA-256 và crypto.timingSafeEqual. Sai trả về 401 Unauthorized.
 3. Phản hồi nhanh chống retry: trả về HTTP 200 OK ({ ok: true }) ngay trước khi chạy script để Zalo không gửi lặp khi xử lý AI hoặc tạo QR mất 2-5 giây.
 4. Lọc trùng lặp: trích xuất message_id; nếu đã tồn tại trong Map cache (tối đa 500 ID gần nhất trong 10 phút) thì bỏ qua ngay.
