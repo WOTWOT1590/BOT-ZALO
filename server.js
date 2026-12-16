@@ -1,183 +1,87 @@
 'use strict';
 
+/**
+ * ZALO BOT RUNNER v3.0.0
+ * Node.js >=20 | Express 4 | PostgreSQL or local JSON
+ * Dashboard is embedded in this file. Only trusted administrator-authored scripts
+ * should be executed: Node.js vm is NOT a security boundary for hostile code.
+ */
 const express = require('express');
-const path = require('path');
-const fs = require('fs');
-const fsp = require('fs/promises');
-const crypto = require('crypto');
-const vm = require('vm');
+const crypto = require('node:crypto');
+const fs = require('node:fs/promises');
+const path = require('node:path');
+const vm = require('node:vm');
 const { Pool } = require('pg');
 
-const PORT = Number(process.env.PORT) || 3000;
-const DATABASE_URL = (process.env.DATABASE_URL || '').trim();
-const ADMIN_PASS = (process.env.ADMIN_PASS || 'admin123').trim();
-const OWNER_ADMIN_UID = (process.env.OWNER_ADMIN_UID || 'fddd835f9800715e2811').trim();
-const PUBLIC_URL = (process.env.PUBLIC_URL || '').replace(/\/+$/, '');
-const ZALO_API_BASE = 'https://bot-api.zaloplatforms.com';
+const app = express();
+app.disable('x-powered-by');
+app.set('trust proxy', 1);
+app.use(express.json({ limit: '2mb' }));
 
-const DATA_DIR = path.join(__dirname, 'data');
-const JSON_DB_PATH = path.join(DATA_DIR, 'bot_manager.json');
+const PORT = Number(process.env.PORT || 3000);
+const ADMIN_PASS = process.env.ADMIN_PASS;
+const PUBLIC_URL = (process.env.PUBLIC_URL || '').replace(/\/$/, '');
+const OWNER_ADMIN_UID = process.env.OWNER_ADMIN_UID || 'fddd835f9800715e2811';
+const BANK_WEBHOOK_SECRET = process.env.BANK_WEBHOOK_SECRET || '';
+const processedTxCache = new Map();
+const processingTx = new Set();
+const SYSTEM_KV_SCRIPT_ID = '__system_bank_hook__';
+const DATABASE_URL = process.env.DATABASE_URL || '';
+const DATA_DIR = path.join(process.cwd(), 'data');
+const JSON_FILE = path.join(DATA_DIR, 'bot_manager.json');
+const ZALO_BASE = 'https://bot-api.zaloplatforms.com/bot';
+const MAX_TEXT = 2000;
 const MAX_LOGS_PER_BOT = 200;
-const DEDUP_MAX_SIZE = 500;
-const DEDUP_TTL_MS = 10 * 60 * 1000;
-const VM_SYNC_TIMEOUT_MS = 5000;
-const VM_ASYNC_TIMEOUT_MS = 15000;
-const FETCH_TIMEOUT_MS = 10000;
+const DEDUPE_TTL = 10 * 60 * 1000;
+const seenMessages = new Map();
 
-if (!process.env.ADMIN_PASS) {
-  console.warn('[WARN] ADMIN_PASS chưa được đặt trong ENV, đang dùng mật khẩu mặc định "admin123".');
+if (!ADMIN_PASS || ADMIN_PASS.length < 16) {
+  console.error('[FATAL] Set ADMIN_PASS to a random secret of at least 16 characters.');
+  process.exit(1);
 }
 
-/* ============================================================================
- * 1. BẢO MẬT & TIỆN ÍCH CHUNG
- * ========================================================================== */
+const pool = DATABASE_URL ? new Pool({
+  connectionString: DATABASE_URL,
+  ssl: process.env.PGSSLMODE === 'disable' ? false : { rejectUnauthorized: false },
+  max: 5,
+  idleTimeoutMillis: 30000,
+  connectionTimeoutMillis: 10000
+}) : null;
 
-function sha256Buffer(input) {
-  return crypto.createHash('sha256').update(String(input || ''), 'utf8').digest();
-}
+const emptyState = () => ({
+  bots: [{
+    id: 'default',
+    name: 'Default Bot',
+    bot_token: '',
+    secret_token: crypto.randomBytes(24).toString('hex'),
+    active_script_id: null,
+    enabled: true,
+    env_json: {},
+    updated_at: new Date().toISOString()
+  }],
+  scripts: [],
+  kv_store: [],
+  execution_logs: []
+});
 
-function safeCompareSecret(provided, expected) {
-  if (!expected) return false;
-  if (!provided || typeof provided !== 'string') return false;
-  return crypto.timingSafeEqual(sha256Buffer(provided), sha256Buffer(expected));
-}
-
-function truncateZaloText(str, maxLen = 2000) {
-  const s = String(str ?? '');
-  if (s.length <= maxLen) return s;
-  return s.slice(0, maxLen - 3) + '...';
-}
-
-function nowIso() {
-  return new Date().toISOString().replace('T', ' ').slice(0, 19);
-}
-
-/* Bộ lọc chống trùng lặp Webhook (Idempotency Cache: tối đa 500 ID / 10 phút) */
-const processedMessageIds = new Map();
-
-function isDuplicateMessage(messageId) {
-  if (!messageId) return false;
-  const now = Date.now();
-  for (const [id, ts] of processedMessageIds.entries()) {
-    if (now - ts > DEDUP_TTL_MS) processedMessageIds.delete(id);
-  }
-  if (processedMessageIds.has(messageId)) return true;
-  if (processedMessageIds.size >= DEDUP_MAX_SIZE) {
-    const oldestKey = processedMessageIds.keys().next().value;
-    processedMessageIds.delete(oldestKey);
-  }
-  processedMessageIds.set(messageId, now);
-  return false;
-}
-
-/* ============================================================================
- * 2. TẦNG LƯU TRỮ KÉP (POSTGRESQL & JSON LOCAL VỚI WRITE QUEUE)
- * ========================================================================== */
-
-const DEFAULT_SAMPLE_CODE = `// Kịch bản mẫu chạy trong VM Sandbox cô lập (timeout 5000ms)
-const text = (event.text || '').trim();
-
-if (text === '/start' || text === '/help') {
-  await reply(
-    'Xin chào ' + event.senderName + '!\\n' +
-    '• Gõ /qr <số_tiền> để tạo mã VietQR\\n' +
-    '• Gõ /thoitiet <thành_phố> để xem thời tiết\\n' +
-    '• Nhắn bất kỳ để đếm số lượt tương tác trong KV Store'
-  );
-  return;
-}
-
-if (text.startsWith('/qr ')) {
-  const amount = Math.max(1000, parseInt(text.replace('/qr ', ''), 10) || 50000);
-  const bankBin = env.BANK_BIN || '970422';
-  const accNo = env.ACCOUNT_NO || '0123456789';
-  const qrUrl = \`https://img.vietqr.io/image/\${bankBin}-\${accNo}-compact.png?amount=\${amount}\`;
-  await api.sendPhoto(event.chatId, qrUrl, \`Quét mã VietQR thanh toán \${amount.toLocaleString('vi-VN')}đ\`);
-  return;
-}
-
-if (text.startsWith('/thoitiet')) {
-  const city = encodeURIComponent(text.replace('/thoitiet', '').trim() || 'Hanoi');
-  const res = await fetch(\`https://wttr.in/\${city}?format=j1\`);
-  const data = await res.json();
-  const cur = data.current_condition?.[0];
-  await reply(\`Thời tiết \${decodeURIComponent(city)}: \${cur?.temp_C || '?'}°C, độ ẩm \${cur?.humidity || '?'}%\`);
-  return;
-}
-
-const counterKey = \`hits:\${event.senderId}\`;
-const hits = (await kv.get(counterKey)) || 0;
-await kv.set(counterKey, hits + 1);
-await reply(\`[\${event.chatType}] Chào \${event.senderName}, đây là tin nhắn thứ \${hits + 1} của bạn.\`);
-`;
-
-function createInitialSeedData() {
-  const ts = nowIso();
-  return {
-    bots: [
-      {
-        id: 'default',
-        name: 'Bot Mặc Định (Default)',
-        bot_token: process.env.DEFAULT_BOT_TOKEN || '',
-        secret_token: process.env.DEFAULT_SECRET_TOKEN || crypto.randomBytes(16).toString('hex'),
-        active_script_id: 'starter_assistant',
-        enabled: true,
-        env_json: {
-          GEMINI_API_KEY: '',
-          BANK_BIN: '970422',
-          ACCOUNT_NO: '0123456789'
-        },
-        updated_at: ts
-      }
-    ],
-    scripts: [
-      {
-        id: 'starter_assistant',
-        bot_id: 'default',
-        title: 'Trợ lý Đa Năng (VietQR + Thời tiết + KV)',
-        description: 'Kịch bản khởi tạo mặc định kiểm thử đầy đủ SDK nội bộ',
-        code: DEFAULT_SAMPLE_CODE,
-        version: 1,
-        updated_at: ts
-      }
-    ],
-    kv_store: [],
-    execution_logs: []
-  };
-}
-
-class StorageEngine {
+class Storage {
   constructor() {
-    this.usePg = Boolean(DATABASE_URL);
-    this.pool = null;
-    this.mem = null;
+    this.state = emptyState();
     this.writeQueue = Promise.resolve();
-    this.nextLogId = 1;
-  }
-
-  getModeLabel() {
-    return this.usePg ? 'PostgreSQL (pg.Pool)' : 'JSON Local (data/bot_manager.json)';
   }
 
   async init() {
-    if (this.usePg) {
-      this.pool = new Pool({
-        connectionString: DATABASE_URL,
-        ssl: DATABASE_URL.includes('localhost') || DATABASE_URL.includes('127.0.0.1')
-          ? false
-          : { rejectUnauthorized: false }
-      });
-
-      await this.pool.query(`
+    if (pool) {
+      await pool.query(`
         CREATE TABLE IF NOT EXISTS bots (
           id TEXT PRIMARY KEY,
           name TEXT NOT NULL,
           bot_token TEXT NOT NULL DEFAULT '',
-          secret_token TEXT NOT NULL DEFAULT '',
-          active_script_id TEXT NOT NULL DEFAULT '',
+          secret_token TEXT NOT NULL,
+          active_script_id TEXT,
           enabled BOOLEAN NOT NULL DEFAULT TRUE,
           env_json JSONB NOT NULL DEFAULT '{}'::jsonb,
-          updated_at TEXT NOT NULL
+          updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
         );
 
         CREATE TABLE IF NOT EXISTS scripts (
@@ -185,969 +89,2074 @@ class StorageEngine {
           bot_id TEXT NOT NULL REFERENCES bots(id) ON DELETE CASCADE,
           title TEXT NOT NULL,
           description TEXT NOT NULL DEFAULT '',
-          code TEXT NOT NULL DEFAULT '',
+          code TEXT NOT NULL,
           version INTEGER NOT NULL DEFAULT 1,
-          updated_at TEXT NOT NULL
+          updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
         );
 
         CREATE TABLE IF NOT EXISTS kv_store (
-          bot_id TEXT NOT NULL,
+          bot_id TEXT NOT NULL REFERENCES bots(id) ON DELETE CASCADE,
           script_id TEXT NOT NULL,
           k TEXT NOT NULL,
           v JSONB,
-          updated_at TEXT NOT NULL,
-          PRIMARY KEY (bot_id, script_id, k)
+          updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+          PRIMARY KEY(bot_id, script_id, k)
         );
 
         CREATE TABLE IF NOT EXISTS execution_logs (
-          id SERIAL PRIMARY KEY,
+          id BIGSERIAL PRIMARY KEY,
           bot_id TEXT NOT NULL,
-          script_id TEXT NOT NULL DEFAULT '',
-          script_title TEXT NOT NULL DEFAULT '',
+          script_id TEXT,
+          script_title TEXT,
           status TEXT NOT NULL,
           duration_ms INTEGER NOT NULL DEFAULT 0,
-          detail TEXT NOT NULL DEFAULT '',
-          created_at TEXT NOT NULL
+          detail JSONB NOT NULL DEFAULT '{}'::jsonb,
+          created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
         );
+
+        CREATE INDEX IF NOT EXISTS idx_logs_bot_created
+        ON execution_logs(bot_id, created_at DESC);
       `);
 
-      const { rows } = await this.pool.query('SELECT COUNT(*)::int AS cnt FROM bots');
-      if (rows[0].cnt === 0) {
-        const seed = createInitialSeedData();
-        const b = seed.bots[0];
-        const s = seed.scripts[0];
-        await this.pool.query(
-          `INSERT INTO bots (id, name, bot_token, secret_token, active_script_id, enabled, env_json, updated_at)
-           VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8)`,
-          [b.id, b.name, b.bot_token, b.secret_token, b.active_script_id, b.enabled, JSON.stringify(b.env_json), b.updated_at]
-        );
-        await this.pool.query(
-          `INSERT INTO scripts (id, bot_id, title, description, code, version, updated_at)
-           VALUES ($1, $2, $3, $4, $5, $6, $7)`,
-          [s.id, s.bot_id, s.title, s.description, s.code, s.version, s.updated_at]
+      const { rows } = await pool.query(
+        'SELECT COUNT(*)::int AS n FROM bots'
+      );
+
+      if (!rows[0].n) {
+        const b = this.state.bots[0];
+
+        await pool.query(
+          `INSERT INTO bots
+          (id,name,bot_token,secret_token,enabled,env_json)
+          VALUES($1,$2,$3,$4,$5,$6)`,
+          [
+            b.id,
+            b.name,
+            process.env.DEFAULT_BOT_TOKEN || '',
+            process.env.DEFAULT_SECRET_TOKEN || b.secret_token,
+            true,
+            {}
+          ]
         );
       }
-      return;
-    }
-
-    await fsp.mkdir(DATA_DIR, { recursive: true });
-    if (!fs.existsSync(JSON_DB_PATH)) {
-      this.mem = createInitialSeedData();
-      await this.flushJson();
     } else {
-      const raw = await fsp.readFile(JSON_DB_PATH, 'utf8');
-      this.mem = JSON.parse(raw);
-      this.mem.bots ||= [];
-      this.mem.scripts ||= [];
-      this.mem.kv_store ||= [];
-      this.mem.execution_logs ||= [];
+      await fs.mkdir(DATA_DIR, { recursive: true });
+
+      try {
+        const raw = await fs.readFile(JSON_FILE, 'utf8');
+        const parsed = JSON.parse(raw);
+        this.state = { ...emptyState(), ...parsed };
+      } catch (e) {
+        if (e.code !== 'ENOENT') throw e;
+
+        if (process.env.DEFAULT_BOT_TOKEN) {
+          this.state.bots[0].bot_token = process.env.DEFAULT_BOT_TOKEN;
+        }
+
+        if (process.env.DEFAULT_SECRET_TOKEN) {
+          this.state.bots[0].secret_token = process.env.DEFAULT_SECRET_TOKEN;
+        }
+
+        await this.flush();
+      }
     }
-    const maxId = this.mem.execution_logs.reduce((m, item) => Math.max(m, Number(item.id) || 0), 0);
-    this.nextLogId = maxId + 1;
   }
 
-  flushJson() {
-    if (this.usePg) return Promise.resolve();
-    const snapshot = JSON.stringify(this.mem, null, 2);
-    this.writeQueue = this.writeQueue.then(() => fsp.writeFile(JSON_DB_PATH, snapshot, 'utf8'));
+  async flush() {
+    if (pool) return;
+
+    this.writeQueue = this.writeQueue.then(async () => {
+      const tmp = `${JSON_FILE}.tmp`;
+
+      await fs.writeFile(
+        tmp,
+        JSON.stringify(this.state, null, 2),
+        { mode: 0o600 }
+      );
+
+      await fs.rename(tmp, JSON_FILE);
+    });
+
     return this.writeQueue;
   }
 
-  async listBots() {
-    if (this.usePg) {
-      const { rows } = await this.pool.query('SELECT * FROM bots ORDER BY (id = \'default\') DESC, id ASC');
-      return rows;
+  async all(table) {
+    if (pool) {
+      const sql = {
+        bots: 'SELECT * FROM bots ORDER BY id',
+        scripts: 'SELECT * FROM scripts ORDER BY updated_at DESC',
+        execution_logs: 'SELECT * FROM execution_logs ORDER BY created_at DESC LIMIT 1000',
+        kv_store: 'SELECT * FROM kv_store'
+      }[table];
+
+      const { rows } = await pool.query(sql);
+
+      return rows.map(r => ({
+        ...r,
+        ...(table === 'bots'
+          ? { env_json: parseJson(r.env_json, {}) }
+          : {}),
+        ...(table === 'execution_logs'
+          ? { detail: parseJson(r.detail, {}) }
+          : {}),
+        ...(table === 'kv_store'
+          ? { v: parseJson(r.v, null) }
+          : {})
+      }));
     }
-    return [...this.mem.bots].sort((a, b) => (a.id === 'default' ? -1 : b.id === 'default' ? 1 : a.id.localeCompare(b.id)));
+
+    return structuredClone(this.state[table] || []);
   }
 
-  async getBot(botId) {
-    if (this.usePg) {
-      const { rows } = await this.pool.query('SELECT * FROM bots WHERE id = $1', [botId]);
+  async getBot(id) {
+    if (pool) {
+      const { rows } = await pool.query(
+        'SELECT * FROM bots WHERE id=$1',
+        [id]
+      );
+
+      return rows[0]
+        ? { ...rows[0], env_json: parseJson(rows[0].env_json, {}) }
+        : null;
+    }
+
+    return this.state.bots.find(x => x.id === id) || null;
+  }
+
+  async getScript(id) {
+    if (pool) {
+      const { rows } = await pool.query(
+        'SELECT * FROM scripts WHERE id=$1',
+        [id]
+      );
+
       return rows[0] || null;
     }
-    return this.mem.bots.find((b) => b.id === botId) || null;
+
+    return this.state.scripts.find(x => x.id === id) || null;
   }
 
-  async upsertBot(payload) {
-    const id = String(payload.id || '').trim();
-    if (!id) throw new Error('Bot ID không được để trống');
-    const existing = await this.getBot(id);
-    const bot = {
-      id,
-      name: String(payload.name || id).trim(),
-      bot_token: String(payload.bot_token ?? existing?.bot_token ?? '').trim(),
-      secret_token: String(payload.secret_token ?? existing?.secret_token ?? '').trim(),
-      active_script_id: String(payload.active_script_id ?? existing?.active_script_id ?? '').trim(),
-      enabled: payload.enabled !== undefined ? Boolean(payload.enabled) : (existing ? Boolean(existing.enabled) : true),
-      env_json: typeof payload.env_json === 'object' && payload.env_json !== null ? payload.env_json : (existing?.env_json || {}),
-      updated_at: nowIso()
-    };
+  async saveBot(b) {
+    b.updated_at = new Date().toISOString();
 
-    if (this.usePg) {
-      await this.pool.query(
-        `INSERT INTO bots (id, name, bot_token, secret_token, active_script_id, enabled, env_json, updated_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8)
-         ON CONFLICT (id) DO UPDATE SET
-           name = EXCLUDED.name,
-           bot_token = EXCLUDED.bot_token,
-           secret_token = EXCLUDED.secret_token,
-           active_script_id = EXCLUDED.active_script_id,
-           enabled = EXCLUDED.enabled,
-           env_json = EXCLUDED.env_json,
-           updated_at = EXCLUDED.updated_at`,
-        [bot.id, bot.name, bot.bot_token, bot.secret_token, bot.active_script_id, bot.enabled, JSON.stringify(bot.env_json), bot.updated_at]
+    if (pool) {
+      await pool.query(
+        `INSERT INTO bots
+        (id,name,bot_token,secret_token,active_script_id,enabled,env_json,updated_at)
+        VALUES($1,$2,$3,$4,$5,$6,$7,NOW())
+        ON CONFLICT(id) DO UPDATE SET
+          name=EXCLUDED.name,
+          bot_token=EXCLUDED.bot_token,
+          secret_token=EXCLUDED.secret_token,
+          active_script_id=EXCLUDED.active_script_id,
+          enabled=EXCLUDED.enabled,
+          env_json=EXCLUDED.env_json,
+          updated_at=NOW()`,
+        [
+          b.id,
+          b.name,
+          b.bot_token,
+          b.secret_token,
+          b.active_script_id,
+          b.enabled,
+          b.env_json || {}
+        ]
       );
     } else {
-      const idx = this.mem.bots.findIndex((b) => b.id === id);
-      if (idx >= 0) this.mem.bots[idx] = bot;
-      else this.mem.bots.push(bot);
-      await this.flushJson();
+      const i = this.state.bots.findIndex(x => x.id === b.id);
+
+      if (i < 0) this.state.bots.push(b);
+      else this.state.bots[i] = b;
+
+      await this.flush();
     }
-    return bot;
+
+    return b;
   }
 
-  async deleteBot(botId) {
-    if (botId === 'default') throw new Error('Không được phép xóa bot mặc định (default)');
-    if (this.usePg) {
-      await this.pool.query('DELETE FROM kv_store WHERE bot_id = $1', [botId]);
-      await this.pool.query('DELETE FROM execution_logs WHERE bot_id = $1', [botId]);
-      await this.pool.query('DELETE FROM bots WHERE id = $1', [botId]);
+  async deleteBot(id) {
+    if (pool) {
+      await pool.query('DELETE FROM bots WHERE id=$1', [id]);
     } else {
-      this.mem.bots = this.mem.bots.filter((b) => b.id !== botId);
-      this.mem.scripts = this.mem.scripts.filter((s) => s.bot_id !== botId);
-      this.mem.kv_store = this.mem.kv_store.filter((k) => k.bot_id !== botId);
-      this.mem.execution_logs = this.mem.execution_logs.filter((l) => l.bot_id !== botId);
-      await this.flushJson();
+      this.state.bots = this.state.bots.filter(x => x.id !== id);
+      this.state.scripts = this.state.scripts.filter(x => x.bot_id !== id);
+      this.state.kv_store = this.state.kv_store.filter(x => x.bot_id !== id);
+      this.state.execution_logs = this.state.execution_logs.filter(x => x.bot_id !== id);
+      await this.flush();
+    }
+  }
+
+  async saveScript(s) {
+    if (pool) {
+      const { rows } = await pool.query(
+        `INSERT INTO scripts
+        (id,bot_id,title,description,code,version,updated_at)
+        VALUES($1,$2,$3,$4,$5,1,NOW())
+        ON CONFLICT(id) DO UPDATE SET
+          title=EXCLUDED.title,
+          description=EXCLUDED.description,
+          code=EXCLUDED.code,
+          version=scripts.version+1,
+          updated_at=NOW()
+        RETURNING *`,
+        [s.id, s.bot_id, s.title, s.description, s.code]
+      );
+
+      return rows[0];
+    }
+
+    const i = this.state.scripts.findIndex(x => x.id === s.id);
+
+    s.version = i < 0 ? 1 : this.state.scripts[i].version + 1;
+    s.updated_at = new Date().toISOString();
+
+    if (i < 0) this.state.scripts.push(s);
+    else this.state.scripts[i] = s;
+
+    await this.flush();
+    return s;
+  }
+
+  async deleteScript(id) {
+    if (pool) {
+      await pool.query('DELETE FROM kv_store WHERE script_id=$1', [id]);
+      await pool.query('DELETE FROM scripts WHERE id=$1', [id]);
+    } else {
+      this.state.scripts = this.state.scripts.filter(x => x.id !== id);
+      this.state.kv_store = this.state.kv_store.filter(x => x.script_id !== id);
+
+      for (const b of this.state.bots) {
+        if (b.active_script_id === id) b.active_script_id = null;
+      }
+
+      await this.flush();
+    }
+
+    const bots = await this.all('bots');
+
+    for (const b of bots) {
+      if (b.active_script_id === id) {
+        b.active_script_id = null;
+        await this.saveBot(b);
+      }
     }
   }
 
   async setActiveScript(botId, scriptId) {
-    const bot = await this.getBot(botId);
-    if (!bot) throw new Error(`Không tìm thấy bot "${botId}"`);
+    const b = await this.getBot(botId);
+
+    if (!b) throw new Error('Bot không tồn tại');
+
     if (scriptId) {
-      const script = await this.getScript(scriptId);
-      if (!script || script.bot_id !== botId) {
-        throw new Error(`Script "${scriptId}" không thuộc về bot "${botId}"`);
+      const s = await this.getScript(scriptId);
+
+      if (!s || s.bot_id !== botId) {
+        throw new Error('Script không thuộc Bot này');
       }
     }
-    return this.upsertBot({ ...bot, active_script_id: scriptId || '' });
+
+    b.active_script_id = scriptId || null;
+    return this.saveBot(b);
   }
 
-  async listScripts(botId) {
-    if (this.usePg) {
-      const { rows } = await this.pool.query(
-        'SELECT * FROM scripts WHERE bot_id = $1 ORDER BY updated_at DESC, id ASC',
-        [botId]
-      );
-      return rows;
-    }
-    return this.mem.scripts.filter((s) => s.bot_id === botId);
-  }
-
-  async getScript(scriptId) {
-    if (this.usePg) {
-      const { rows } = await this.pool.query('SELECT * FROM scripts WHERE id = $1', [scriptId]);
-      return rows[0] || null;
-    }
-    return this.mem.scripts.find((s) => s.id === scriptId) || null;
-  }
-
-  async upsertScript(payload) {
-    const id = String(payload.id || '').trim();
-    const botId = String(payload.bot_id || '').trim();
-    if (!id || !botId) throw new Error('Thiếu script id hoặc bot_id');
-    const existing = await this.getScript(id);
-    const nextVersion = existing ? Number(existing.version || 1) + 1 : 1;
-    const record = {
-      id,
-      bot_id: botId,
-      title: String(payload.title || id).trim(),
-      description: String(payload.description || '').trim(),
-      code: String(payload.code || ''),
-      version: nextVersion,
-      updated_at: nowIso()
-    };
-
-    if (this.usePg) {
-      await this.pool.query(
-        `INSERT INTO scripts (id, bot_id, title, description, code, version, updated_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7)
-         ON CONFLICT (id) DO UPDATE SET
-           bot_id = EXCLUDED.bot_id,
-           title = EXCLUDED.title,
-           description = EXCLUDED.description,
-           code = EXCLUDED.code,
-           version = EXCLUDED.version,
-           updated_at = EXCLUDED.updated_at`,
-        [record.id, record.bot_id, record.title, record.description, record.code, record.version, record.updated_at]
-      );
-    } else {
-      const idx = this.mem.scripts.findIndex((s) => s.id === id);
-      if (idx >= 0) this.mem.scripts[idx] = record;
-      else this.mem.scripts.unshift(record);
-      await this.flushJson();
-    }
-    return record;
-  }
-
-  async deleteScript(scriptId) {
-    const script = await this.getScript(scriptId);
-    if (!script) return;
-    if (this.usePg) {
-      await this.pool.query('DELETE FROM scripts WHERE id = $1', [scriptId]);
-      await this.pool.query(
-        `UPDATE bots SET active_script_id = '', updated_at = $1 WHERE id = $2 AND active_script_id = $3`,
-        [nowIso(), script.bot_id, scriptId]
-      );
-    } else {
-      this.mem.scripts = this.mem.scripts.filter((s) => s.id !== scriptId);
-      const bot = this.mem.bots.find((b) => b.id === script.bot_id);
-      if (bot && bot.active_script_id === scriptId) {
-        bot.active_script_id = '';
-        bot.updated_at = nowIso();
-      }
-      await this.flushJson();
-    }
-  }
-
-  /* KV Store phân tách theo (bot_id, script_id, k) */
   async kvGet(botId, scriptId, key) {
-    if (this.usePg) {
-      const { rows } = await this.pool.query(
-        'SELECT v FROM kv_store WHERE bot_id = $1 AND script_id = $2 AND k = $3',
-        [botId, scriptId, String(key)]
+    if (pool) {
+      const { rows } = await pool.query(
+        'SELECT v FROM kv_store WHERE bot_id=$1 AND script_id=$2 AND k=$3',
+        [botId, scriptId, key]
       );
-      return rows[0] ? rows[0].v : null;
+
+      return rows.length ? parseJson(rows[0].v, null) : null;
     }
-    const found = this.mem.kv_store.find((x) => x.bot_id === botId && x.script_id === scriptId && x.k === String(key));
-    return found ? found.v : null;
+
+    const r = this.state.kv_store.find(
+      x => x.bot_id === botId &&
+        x.script_id === scriptId &&
+        x.k === key
+    );
+
+    return r ? r.v : null;
   }
 
-  async kvSet(botId, scriptId, key, val) {
-    const k = String(key);
-    const ts = nowIso();
-    if (this.usePg) {
-      await this.pool.query(
-        `INSERT INTO kv_store (bot_id, script_id, k, v, updated_at)
-         VALUES ($1, $2, $3, $4::jsonb, $5)
-         ON CONFLICT (bot_id, script_id, k) DO UPDATE SET v = EXCLUDED.v, updated_at = EXCLUDED.updated_at`,
-        [botId, scriptId, k, JSON.stringify(val ?? null), ts]
+  async kvSet(botId, scriptId, key, value) {
+    if (pool) {
+      await pool.query(
+        `INSERT INTO kv_store
+        (bot_id,script_id,k,v,updated_at)
+        VALUES($1,$2,$3,$4,NOW())
+        ON CONFLICT(bot_id,script_id,k)
+        DO UPDATE SET v=EXCLUDED.v,updated_at=NOW()`,
+        [botId, scriptId, key, value]
       );
     } else {
-      const idx = this.mem.kv_store.findIndex((x) => x.bot_id === botId && x.script_id === scriptId && x.k === k);
-      const entry = { bot_id: botId, script_id: scriptId, k, v: val ?? null, updated_at: ts };
-      if (idx >= 0) this.mem.kv_store[idx] = entry;
-      else this.mem.kv_store.push(entry);
-      await this.flushJson();
+      const i = this.state.kv_store.findIndex(
+        x => x.bot_id === botId &&
+          x.script_id === scriptId &&
+          x.k === key
+      );
+
+      const r = {
+        bot_id: botId,
+        script_id: scriptId,
+        k: key,
+        v: value,
+        updated_at: new Date().toISOString()
+      };
+
+      if (i < 0) this.state.kv_store.push(r);
+      else this.state.kv_store[i] = r;
+
+      await this.flush();
     }
   }
 
-  async kvDel(botId, scriptId, key) {
-    const k = String(key);
-    if (this.usePg) {
-      await this.pool.query('DELETE FROM kv_store WHERE bot_id = $1 AND script_id = $2 AND k = $3', [botId, scriptId, k]);
+  async kvDelete(botId, scriptId, key) {
+    if (pool) {
+      await pool.query(
+        'DELETE FROM kv_store WHERE bot_id=$1 AND script_id=$2 AND k=$3',
+        [botId, scriptId, key]
+      );
     } else {
-      this.mem.kv_store = this.mem.kv_store.filter((x) => !(x.bot_id === botId && x.script_id === scriptId && x.k === k));
-      await this.flushJson();
+      this.state.kv_store = this.state.kv_store.filter(
+        x => !(x.bot_id === botId &&
+          x.script_id === scriptId &&
+          x.k === key)
+      );
+
+      await this.flush();
     }
   }
 
   async kvList(botId, scriptId) {
-    if (this.usePg) {
-      const { rows } = await this.pool.query(
-        'SELECT bot_id, script_id, k, v, updated_at FROM kv_store WHERE bot_id = $1 AND script_id = $2 ORDER BY k ASC',
+    if (pool) {
+      const { rows } = await pool.query(
+        'SELECT k,v,updated_at FROM kv_store WHERE bot_id=$1 AND script_id=$2 ORDER BY k',
         [botId, scriptId]
       );
-      return rows;
+
+      return rows.map(x => ({ ...x, v: parseJson(x.v, null) }));
     }
-    return this.mem.kv_store.filter((x) => x.bot_id === botId && x.script_id === scriptId);
+
+    return this.state.kv_store.filter(
+      x => x.bot_id === botId && x.script_id === scriptId
+    );
   }
 
-  /* Execution Logs (tự cắt tỉa giữ tối đa 200 dòng mỗi bot) */
-  async addLog({ bot_id, script_id = '', script_title = '', status, duration_ms = 0, detail = '' }) {
-    const created_at = nowIso();
-    if (this.usePg) {
-      await this.pool.query(
-        `INSERT INTO execution_logs (bot_id, script_id, script_title, status, duration_ms, detail, created_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7)`,
-        [bot_id, script_id, script_title, status, Math.round(duration_ms), String(detail).slice(0, 1000), created_at]
+  async addLog(log) {
+    if (pool) {
+      await pool.query(
+        `INSERT INTO execution_logs
+        (bot_id,script_id,script_title,status,duration_ms,detail)
+        VALUES($1,$2,$3,$4,$5,$6)`,
+        [
+          log.bot_id,
+          log.script_id,
+          log.script_title,
+          log.status,
+          log.duration_ms,
+          log.detail || {}
+        ]
       );
-      await this.pool.query(
-        `DELETE FROM execution_logs WHERE bot_id = $1 AND id NOT IN (
-           SELECT id FROM execution_logs WHERE bot_id = $1 ORDER BY id DESC LIMIT $2
-         )`,
-        [bot_id, MAX_LOGS_PER_BOT]
+
+      await pool.query(
+        `DELETE FROM execution_logs
+        WHERE bot_id=$1 AND id NOT IN (
+          SELECT id FROM execution_logs
+          WHERE bot_id=$1
+          ORDER BY created_at DESC
+          LIMIT $2
+        )`,
+        [log.bot_id, MAX_LOGS_PER_BOT]
       );
     } else {
-      this.mem.execution_logs.unshift({
-        id: this.nextLogId++,
-        bot_id,
-        script_id,
-        script_title,
-        status,
-        duration_ms: Math.round(duration_ms),
-        detail: String(detail).slice(0, 1000),
-        created_at
+      this.state.execution_logs.unshift({
+        ...log,
+        id: crypto.randomUUID(),
+        created_at: new Date().toISOString()
       });
-      const perBot = this.mem.execution_logs.filter((l) => l.bot_id === bot_id);
-      if (perBot.length > MAX_LOGS_PER_BOT) {
-        const keepIds = new Set(perBot.slice(0, MAX_LOGS_PER_BOT).map((l) => l.id));
-        this.mem.execution_logs = this.mem.execution_logs.filter((l) => l.bot_id !== bot_id || keepIds.has(l.id));
-      }
-      await this.flushJson();
+
+      const counts = {};
+
+      this.state.execution_logs = this.state.execution_logs.filter(x => {
+        counts[x.bot_id] = (counts[x.bot_id] || 0) + 1;
+        return counts[x.bot_id] <= MAX_LOGS_PER_BOT;
+      });
+
+      await this.flush();
     }
   }
 
-  async listLogs(botId) {
-    if (this.usePg) {
-      const { rows } = await this.pool.query(
-        'SELECT * FROM execution_logs WHERE bot_id = $1 ORDER BY id DESC LIMIT $2',
-        [botId, MAX_LOGS_PER_BOT]
+  async claimTransaction(botId, txId, value) {
+    const key = `tx:${txId}`;
+
+    if (pool) {
+      const r = await pool.query(
+        `INSERT INTO kv_store
+        (bot_id,script_id,k,v,updated_at)
+        VALUES($1,$2,$3,$4,NOW())
+        ON CONFLICT(bot_id,script_id,k) DO NOTHING
+        RETURNING k`,
+        [botId, SYSTEM_KV_SCRIPT_ID, key, value]
       );
-      return rows;
+
+      return r.rowCount === 1;
     }
-    return this.mem.execution_logs.filter((l) => l.bot_id === botId).slice(0, MAX_LOGS_PER_BOT);
+
+    if (this.state.kv_store.some(
+      x => x.bot_id === botId &&
+        x.script_id === SYSTEM_KV_SCRIPT_ID &&
+        x.k === key
+    )) {
+      return false;
+    }
+
+    this.state.kv_store.push({
+      bot_id: botId,
+      script_id: SYSTEM_KV_SCRIPT_ID,
+      k: key,
+      v: value,
+      updated_at: new Date().toISOString()
+    });
+
+    await this.flush();
+    return true;
   }
 
-  async exportBackup() {
-    if (this.usePg) {
-      const [bots, scripts, kv] = await Promise.all([
-        this.pool.query('SELECT * FROM bots'),
-        this.pool.query('SELECT * FROM scripts'),
-        this.pool.query('SELECT * FROM kv_store')
-      ]);
-      return { exported_at: nowIso(), bots: bots.rows, scripts: scripts.rows, kv_store: kv.rows };
-    }
+  async backup() {
     return {
-      exported_at: nowIso(),
-      bots: this.mem.bots,
-      scripts: this.mem.scripts,
-      kv_store: this.mem.kv_store
+      bots: await this.all('bots'),
+      scripts: await this.all('scripts'),
+      kv_store: await this.all('kv_store'),
+      created_at: new Date().toISOString(),
+      format: 'zalo-bot-runner-backup-v1'
     };
   }
-
-  async importBackup(data) {
-    if (!data || !Array.isArray(data.bots)) throw new Error('File backup JSON không hợp lệ');
-    for (const b of data.bots) {
-      await this.upsertBot(b);
-    }
-    if (Array.isArray(data.scripts)) {
-      for (const s of data.scripts) {
-        await this.upsertScript(s);
-      }
-    }
-    if (Array.isArray(data.kv_store)) {
-      for (const item of data.kv_store) {
-        await this.kvSet(item.bot_id, item.script_id, item.k, item.v);
-      }
-    }
-  }
 }
 
-const db = new StorageEngine();
+const db = new Storage();
 
-/* ============================================================================
- * 3. OUTBOUND ZALO BOT PLATFORM CLIENT (ĐẦY ĐỦ 12 API REFERENCE)
- * ========================================================================== */
-
-async function callZaloBotApi(botToken, method, payload = {}, { dryRun = false, recorder = null } = {}) {
-  const cleanBody = { ...payload };
-  if (typeof cleanBody.text === 'string') {
-    cleanBody.text = truncateZaloText(cleanBody.text, 2000);
-  }
-  if (typeof cleanBody.caption === 'string') {
-    cleanBody.caption = truncateZaloText(cleanBody.caption, 2000);
-  }
-
-  if (recorder) {
-    recorder.push({ method, payload: cleanBody, dryRun });
-  }
-
-  if (dryRun) {
-    return {
-      ok: true,
-      dry_run: true,
-      result: { message_id: `dry_${Date.now()}`, date: Date.now() }
-    };
-  }
-
-  if (!botToken) {
-    throw new Error(`Bot chưa cấu hình bot_token khi gọi ${method}`);
-  }
-
-  const endpoint = `${ZALO_API_BASE}/bot${encodeURIComponent(botToken)}/${encodeURIComponent(method)}`;
-  const res = await fetch(endpoint, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(cleanBody),
-    signal: AbortSignal.timeout(FETCH_TIMEOUT_MS)
-  });
-
-  const json = await res.json().catch(() => ({ ok: false, description: `Invalid JSON (HTTP ${res.status})` }));
-  if (!res.ok || json.ok === false) {
-    throw new Error(`Zalo API ${method} lỗi (${json.error_code || res.status}): ${json.description || 'Unknown error'}`);
-  }
-  return json;
-}
-
-function buildZaloSdk(bot, opts = {}) {
-  const exec = (method, body) => callZaloBotApi(bot.bot_token, method, body, opts);
-  return {
-    /* Bot & Webhook Management */
-    getMe: () => exec('getMe', {}),
-    getUpdates: (params = {}) => exec('getUpdates', { timeout: 30, ...params }),
-    setWebhook: (url, secretToken) => exec('setWebhook', { url, secret_token: secretToken }),
-    testWebhook: () => exec('testWebhook', {}),
-    deleteWebhook: () => exec('deleteWebhook', {}),
-    getWebhookInfo: () => exec('getWebhookInfo', {}),
-
-    /* Messaging & Media */
-    sendMessage: (chatId, text, extra = {}) => exec('sendMessage', { chat_id: String(chatId), text, ...extra }),
-    sendPhoto: (chatId, photoUrl, caption = '', extra = {}) =>
-      exec('sendPhoto', { chat_id: String(chatId), photo: photoUrl, ...(caption ? { caption } : {}), ...extra }),
-    sendSticker: (chatId, stickerId, extra = {}) =>
-      exec('sendSticker', { chat_id: String(chatId), sticker: String(stickerId), ...extra }),
-    sendVoice: (chatId, voiceUrl, extra = {}) =>
-      exec('sendVoice', { chat_id: String(chatId), voice_url: voiceUrl, ...extra }),
-    sendFile: (chatId, fileUrl, fileName = '', caption = '', extra = {}) =>
-      exec('sendFile', {
-        chat_id: String(chatId),
-        file_url: fileUrl,
-        ...(fileName ? { file_name: fileName } : {}),
-        ...(caption ? { caption } : {}),
-        ...extra
-      }),
-    sendFileBuffer: async (chatId, buffer, fileName, caption = '') => {
-      const meta = {
-        chat_id: String(chatId),
-        file_name: fileName,
-        caption: truncateZaloText(caption, 2000),
-        multipart: true
-      };
-      if (opts.recorder) opts.recorder.push({ method: 'sendFile(multipart)', payload: meta, dryRun: Boolean(opts.dryRun) });
-      if (opts.dryRun) return { ok: true, dry_run: true, result: { message_id: `dry_${Date.now()}` } };
-      if (!bot.bot_token) throw new Error('Bot chưa cấu hình bot_token khi gọi sendFile');
-
-      const form = new FormData();
-      form.append('chat_id', String(chatId));
-      form.append('file', new Blob([buffer]), fileName);
-      if (fileName) form.append('file_name', fileName);
-      if (caption) form.append('caption', truncateZaloText(caption, 2000));
-
-      const res = await fetch(`${ZALO_API_BASE}/bot${encodeURIComponent(bot.bot_token)}/sendFile`, {
-        method: 'POST',
-        body: form,
-        signal: AbortSignal.timeout(FETCH_TIMEOUT_MS)
-      });
-      const json = await res.json().catch(() => ({ ok: false, description: `HTTP ${res.status}` }));
-      if (!res.ok || json.ok === false) {
-        throw new Error(`Zalo API sendFile lỗi (${json.error_code || res.status}): ${json.description || 'Unknown error'}`);
-      }
-      return json;
-    },
-    sendChatAction: (chatId, action = 'typing') =>
-      exec('sendChatAction', { chat_id: String(chatId), action }),
-
-    /* Generic Extensible Call */
-    call: (method, body = {}) => exec(method, body)
-  };
-}
-
-/* ============================================================================
- * 4. CHUẨN HÓA PAYLOAD WEBHOOK & THỰC THI VM SANDBOX
- * ========================================================================== */
-
-function normalizeZaloEvent(rawBody) {
-  const body = rawBody && typeof rawBody === 'object' ? rawBody : {};
-  const msg = body.message || body.result?.message || body.data?.message || body;
-  const from = msg.from || body.from || {};
-  const chat = msg.chat || body.chat || {};
-
-  const senderId = String(from.id || msg.sender_id || body.sender_id || '');
-  const chatId = String(chat.id || msg.chat_id || senderId || '');
-  const rawChatType = String(chat.chat_type || msg.chat_type || 'PRIVATE').toUpperCase();
-  const chatType = rawChatType === 'GROUP' ? 'GROUP' : 'PRIVATE';
-
-  return {
-    eventName: String(body.event_name || body.result?.event_name || 'message.text.received'),
-    messageId: String(msg.message_id || body.message_id || ''),
-    messageType: String(msg.message_type || 'CHAT_TEXT'),
-    date: Number(msg.date || Date.now()),
-    text: String(msg.text ?? msg.caption ?? ''),
-    chatId,
-    senderId,
-    senderName: String(from.display_name || from.name || 'Người dùng Zalo'),
-    isBot: Boolean(from.is_bot),
-    chatType,
-    media: {
-      photo_url: msg.photo_url || null,
-      sticker: msg.sticker || null,
-      sticker_url: msg.sticker_url || null,
-      voice_url: msg.voice_url || null,
-      file_url: msg.file_url || null,
-      file_name: msg.file_name || null,
-      file_size: msg.file_size || null,
-      link_url: msg.link_url || null,
-      title: msg.title || null,
-      description: msg.description || null,
-      thumbnail_url: msg.thumbnail_url || null
-    },
-    raw: body
-  };
-}
-
-async function runScriptInSandbox(bot, script, event, { dryRun = false } = {}) {
-  const outboundCalls = [];
-  const consoleLogs = [];
-  const baseSdk = buildZaloSdk(bot, { dryRun, recorder: outboundCalls });
-  const sdk = {
-    ...baseSdk,
-    sendVoice: (chatId, voiceUrl, extra = {}) => {
-      if (event.chatType === 'GROUP') {
-        consoleLogs.push('[WARN] Zalo sendVoice chỉ hỗ trợ chat 1-1 (PRIVATE), có thể không hiển thị trong GROUP.');
-      }
-      return baseSdk.sendVoice(chatId, voiceUrl, extra);
-    }
-  };
-  let replied = false;
-
-  const safeFetch = (url, init = {}) => {
-    const signals = [AbortSignal.timeout(FETCH_TIMEOUT_MS)];
-    if (init.signal) signals.push(init.signal);
-    return fetch(url, { ...init, signal: AbortSignal.any(signals) });
-  };
-
-  const sandbox = Object.create(null);
-  sandbox.event = Object.freeze({ ...event, media: Object.freeze({ ...event.media }) });
-  sandbox.api = Object.freeze(sdk);
-  sandbox.kv = Object.freeze({
-    get: (k) => db.kvGet(bot.id, script.id, k),
-    set: (k, v) => db.kvSet(bot.id, script.id, k, v),
-    del: (k) => db.kvDel(bot.id, script.id, k)
-  });
-  sandbox.env = Object.freeze({ ...(bot.env_json || {}) });
-  sandbox.fetch = safeFetch;
-  sandbox.http = Object.freeze({
-    get: (url, headers = {}) => safeFetch(url, { method: 'GET', headers }),
-    post: (url, body, headers = {}) =>
-      safeFetch(url, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', ...headers },
-        body: typeof body === 'string' ? body : JSON.stringify(body)
-      })
-  });
-  sandbox.reply = async (text, extra = {}) => {
-    if (replied) return null;
-    replied = true;
-    return sdk.sendMessage(event.chatId, text, extra);
-  };
-  sandbox.console = Object.freeze({
-    log: (...args) => consoleLogs.push(args.map((a) => (typeof a === 'object' ? JSON.stringify(a) : String(a))).join(' ')),
-    warn: (...args) => consoleLogs.push('[WARN] ' + args.join(' ')),
-    error: (...args) => consoleLogs.push('[ERR] ' + args.join(' '))
-  });
-  sandbox.JSON = JSON;
-  sandbox.Math = Math;
-  sandbox.Date = Date;
-  sandbox.URL = URL;
-  sandbox.URLSearchParams = URLSearchParams;
-  sandbox.encodeURIComponent = encodeURIComponent;
-  sandbox.decodeURIComponent = decodeURIComponent;
-  sandbox.setTimeout = setTimeout;
-  sandbox.clearTimeout = clearTimeout;
-  sandbox.process = undefined;
-  sandbox.require = undefined;
-  sandbox.module = undefined;
-  sandbox.exports = undefined;
-  sandbox.__dirname = undefined;
-  sandbox.__filename = undefined;
-
-  const context = vm.createContext(sandbox, {
-    codeGeneration: { strings: false, wasm: false }
-  });
-
-  const wrappedCode = `(async () => {\n${script.code}\n})()`;
-  const compiled = new vm.Script(wrappedCode, { filename: `${bot.id}/${script.id}.js` });
-
-  const start = performance.now();
-  const promiseResult = compiled.runInContext(context, { timeout: VM_SYNC_TIMEOUT_MS });
-
-  let asyncTimer;
-  try {
-    await Promise.race([
-      promiseResult,
-      new Promise((_, reject) => {
-        asyncTimer = setTimeout(() => reject(new Error(`VM Async Execution Timeout (>${VM_ASYNC_TIMEOUT_MS}ms)`)), VM_ASYNC_TIMEOUT_MS);
-      })
-    ]);
-  } finally {
-    clearTimeout(asyncTimer);
-  }
-
-  return {
-    duration_ms: Math.round(performance.now() - start),
-    outboundCalls,
-    consoleLogs
-  };
-}
-
-async function processWebhookEvent(botId, rawBody) {
-  const start = performance.now();
-  const bot = await db.getBot(botId);
-  if (!bot) return;
-
-  const event = normalizeZaloEvent(rawBody);
-  if (event.isBot) return;
-
-  if (isDuplicateMessage(event.messageId)) {
-    return;
-  }
-
-  if (!bot.enabled) {
-    await db.addLog({
-      bot_id: bot.id,
-      status: 'skipped',
-      duration_ms: performance.now() - start,
-      detail: 'Bot đang ở trạng thái tắt (enabled=false)'
-    });
-    return;
-  }
-
-  const trimmedText = event.text.trim();
-
-  /* Lệnh điều khiển trực tiếp từ OWNER_ADMIN_UID */
-  if (OWNER_ADMIN_UID && event.senderId === OWNER_ADMIN_UID && (trimmedText === '/scripts' || trimmedText.startsWith('/switch '))) {
-    const sdk = buildZaloSdk(bot);
-    try {
-      if (trimmedText === '/scripts') {
-        const scripts = await db.listScripts(bot.id);
-        const lines = scripts.length
-          ? scripts.map((s) => `• ${s.id} — ${s.title} ${s.id === bot.active_script_id ? '[ĐANG BẬT]' : ''}`)
-          : ['(Bot chưa có kịch bản nào)'];
-        await sdk.sendMessage(event.chatId, `Danh sách kịch bản của [${bot.name}]:\n${lines.join('\n')}`);
-        await db.addLog({
-          bot_id: bot.id,
-          script_title: 'Admin Command',
-          status: 'success',
-          duration_ms: performance.now() - start,
-          detail: 'OWNER_ADMIN_UID executed /scripts'
-        });
-        return;
-      }
-
-      if (trimmedText.startsWith('/switch ')) {
-        const targetId = trimmedText.slice('/switch '.length).trim();
-        await db.setActiveScript(bot.id, targetId);
-        await sdk.sendMessage(event.chatId, `Đã chuyển kịch bản đang bật của [${bot.name}] sang: ${targetId}`);
-        await db.addLog({
-          bot_id: bot.id,
-          script_id: targetId,
-          script_title: 'Admin Command',
-          status: 'success',
-          duration_ms: performance.now() - start,
-          detail: `OWNER_ADMIN_UID switched active script -> ${targetId}`
-        });
-        return;
-      }
-    } catch (err) {
-      await sdk.sendMessage(event.chatId, `Lỗi lệnh Admin: ${err.message}`).catch(() => {});
-      await db.addLog({
-        bot_id: bot.id,
-        script_title: 'Admin Command',
-        status: 'error',
-        duration_ms: performance.now() - start,
-        detail: err.message
-      });
-      return;
-    }
-  }
-
-  if (!bot.active_script_id) {
-    await db.addLog({
-      bot_id: bot.id,
-      status: 'skipped',
-      duration_ms: performance.now() - start,
-      detail: 'Bot chưa kích hoạt kịch bản nào (active_script_id trống)'
-    });
-    return;
-  }
-
-  const script = await db.getScript(bot.active_script_id);
-  if (!script) {
-    await db.addLog({
-      bot_id: bot.id,
-      script_id: bot.active_script_id,
-      status: 'error',
-      duration_ms: performance.now() - start,
-      detail: `Không tìm thấy kịch bản "${bot.active_script_id}"`
-    });
-    return;
-  }
+function parseJson(v, fallback) {
+  if (v == null) return fallback;
+  if (typeof v === 'object') return v;
 
   try {
-    const result = await runScriptInSandbox(bot, script, event, { dryRun: false });
-    await db.addLog({
-      bot_id: bot.id,
-      script_id: script.id,
-      script_title: script.title,
-      status: 'success',
-      duration_ms: result.duration_ms,
-      detail: `API calls: ${result.outboundCalls.length} · ${event.eventName} (${event.chatType})`
-    });
-  } catch (err) {
-    await db.addLog({
-      bot_id: bot.id,
-      script_id: script.id,
-      script_title: script.title,
-      status: 'error',
-      duration_ms: performance.now() - start,
-      detail: err.message
-    });
+    return JSON.parse(v);
+  } catch {
+    return fallback;
   }
 }
 
-/* ============================================================================
- * 5. EXPRESS SERVER, WEBHOOK INGRESS & INTERNAL REST API
- * ========================================================================== */
+function safeId(v) {
+  return typeof v === 'string' &&
+    /^[a-zA-Z0-9_-]{1,64}$/.test(v);
+}
 
-const app = express();
-app.set('trust proxy', 1);
-app.use(express.json({ limit: '1mb' }));
-app.use(express.static(path.join(__dirname, 'public')));
+function truncate(s, n = MAX_TEXT) {
+  return String(s ?? '').slice(0, n);
+}
 
-app.get('/', (req, res) => {
-  const publicHtml = path.join(__dirname, 'public', 'index.html');
-  const rootHtml = path.join(__dirname, 'index.html');
-  if (fs.existsSync(publicHtml)) return res.sendFile(publicHtml);
-  if (fs.existsSync(rootHtml)) return res.sendFile(rootHtml);
-  res.status(404).type('html').send(
-    '<h3>Chưa tìm thấy file giao diện!</h3>' +
-    '<p>Hãy lưu code giao diện vào <code>public/index.html</code> rồi tải lại trang.</p>'
-  );
-});
+function timingSafeEqualString(a, b) {
+  const aa = crypto.createHash('sha256').update(String(a || '')).digest();
+  const bb = crypto.createHash('sha256').update(String(b || '')).digest();
+  return crypto.timingSafeEqual(aa, bb);
+}
 
-app.get('/health', (req, res) => {
-  res.json({ ok: true, uptime: Math.round(process.uptime()), storage: db.getModeLabel() });
-});
+function adminAuth(req, res, next) {
+  const key = req.get('x-admin-key') ||
+    (req.get('authorization') || '').replace(/^Bearer\s+/i, '');
 
-/* Middleware xác thực x-admin-key cho toàn bộ /api/* */
-function requireAdminAuth(req, res, next) {
-  const key = req.headers['x-admin-key'];
-  if (!safeCompareSecret(String(key || ''), ADMIN_PASS)) {
-    return res.status(401).json({ ok: false, error: 'Unauthorized: Sai khóa x-admin-key' });
+  if (!key || !timingSafeEqualString(key, ADMIN_PASS)) {
+    return res.status(401).json({
+      ok: false,
+      error: 'Unauthorized'
+    });
   }
+
   next();
 }
 
-/* Zalo Webhook Ingress: /webhook (bot default) & /webhook/:botId */
-async function handleZaloWebhook(req, res) {
-  const botId = req.params.botId || 'default';
-  const bot = await db.getBot(botId);
-  if (!bot) {
-    return res.status(404).json({ ok: false, error: 'Bot not found' });
+async function zaloCall(bot, method, payload = {}) {
+  if (!bot?.bot_token) {
+    throw new Error(`Bot ${bot?.id || ''} chưa cấu hình bot_token`);
   }
 
-  const incomingSecret = req.headers['x-bot-api-secret-token'];
-  if (!safeCompareSecret(String(incomingSecret || ''), bot.secret_token)) {
-    return res.status(401).json({ ok: false, error: 'Invalid X-Bot-Api-Secret-Token' });
-  }
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 15000);
 
-  /* Phản hồi 200 OK ngay lập tức để chống Zalo retry lặp webhook */
-  res.status(200).json({ ok: true });
-
-  setImmediate(() => {
-    processWebhookEvent(botId, req.body).catch((err) => {
-      console.error(`[Webhook Error][${botId}]`, err);
-    });
-  });
-}
-
-app.post('/webhook', handleZaloWebhook);
-app.post('/webhook/:botId', handleZaloWebhook);
-
-/* Internal Management APIs */
-app.get('/api/overview', requireAdminAuth, async (req, res) => {
   try {
-    const bots = await db.listBots();
-    const requestedBotId = String(req.query.botId || 'default');
-    const activeBot = bots.find((b) => b.id === requestedBotId) || bots[0];
-    const botId = activeBot ? activeBot.id : 'default';
-    const [scripts, logs] = await Promise.all([
-      db.listScripts(botId),
-      db.listLogs(botId)
-    ]);
-    res.json({
-      ok: true,
-      storageMode: db.getModeLabel(),
-      bots,
-      scripts,
-      logs
-    });
-  } catch (err) {
-    res.status(500).json({ ok: false, error: err.message });
-  }
-});
+    const r = await fetch(
+      `${ZALO_BASE}${encodeURIComponent(bot.bot_token)}/${method}`,
+      {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(payload),
+        signal: controller.signal
+      }
+    );
 
-app.post('/api/bots', requireAdminAuth, async (req, res) => {
-  try {
-    const bot = await db.upsertBot(req.body);
-    res.json({ ok: true, bot });
-  } catch (err) {
-    res.status(400).json({ ok: false, error: err.message });
-  }
-});
+    const data = await r.json().catch(() => ({
+      ok: false,
+      description: `HTTP ${r.status}`
+    }));
 
-app.delete('/api/bots/:botId', requireAdminAuth, async (req, res) => {
-  try {
-    await db.deleteBot(req.params.botId);
-    res.json({ ok: true });
-  } catch (err) {
-    res.status(400).json({ ok: false, error: err.message });
-  }
-});
-
-app.post('/api/bots/:botId/zalo-sync', requireAdminAuth, async (req, res) => {
-  try {
-    const bot = await db.getBot(req.params.botId);
-    if (!bot) return res.status(404).json({ ok: false, error: 'Không tìm thấy bot' });
-
-    const sdk = buildZaloSdk(bot);
-    const me = await sdk.getMe();
-
-    const baseUrl = PUBLIC_URL || `${req.protocol}://${req.get('host')}`;
-    const hookPath = bot.id === 'default' ? '/webhook' : `/webhook/${encodeURIComponent(bot.id)}`;
-    const webhookUrl = `${baseUrl}${hookPath}`;
-
-    let secret = bot.secret_token;
-    if (!secret || secret.length < 8) {
-      secret = crypto.randomBytes(16).toString('hex');
-      await db.upsertBot({ ...bot, secret_token: secret });
+    if (!r.ok || data.ok === false) {
+      throw new Error(
+        data.description ||
+        data.message ||
+        `Zalo API HTTP ${r.status}`
+      );
     }
 
-    const hookRes = await sdk.setWebhook(webhookUrl, secret);
-    res.json({
-      ok: true,
-      botInfo: me.result || me,
-      webhookUrl,
-      webhook: hookRes.result || hookRes
-    });
-  } catch (err) {
-    res.status(400).json({ ok: false, error: err.message });
+    return data;
+  } finally {
+    clearTimeout(timer);
   }
-});
+}
 
-app.post('/api/scripts', requireAdminAuth, async (req, res) => {
-  try {
-    const script = await db.upsertScript(req.body);
-    res.json({ ok: true, script });
-  } catch (err) {
-    res.status(400).json({ ok: false, error: err.message });
-  }
-});
+function normalizeEvent(body) {
+  const root = body || {};
+  const raw = root.event || root.data || root.result || root;
+  const message = raw.message || raw.result?.message || root.message || raw;
+  const chat = raw.chat || message.chat || root.chat || {};
+  const from = raw.from || message.from || raw.sender || message.sender || {};
 
-app.delete('/api/scripts/:scriptId', requireAdminAuth, async (req, res) => {
-  try {
-    await db.deleteScript(req.params.scriptId);
-    res.json({ ok: true });
-  } catch (err) {
-    res.status(400).json({ ok: false, error: err.message });
-  }
-});
+  const type = String(
+    raw.event_name ||
+    raw.eventName ||
+    root.event_name ||
+    message.message_type ||
+    message.type ||
+    'message.text.received'
+  ).toLowerCase();
 
-app.post('/api/bots/:botId/activate', requireAdminAuth, async (req, res) => {
-  try {
-    const bot = await db.setActiveScript(req.params.botId, req.body?.scriptId || '');
-    res.json({ ok: true, bot });
-  } catch (err) {
-    res.status(400).json({ ok: false, error: err.message });
-  }
-});
+  const content =
+    message.text ??
+    raw.text ??
+    message.caption ??
+    root.text ??
+    '';
 
-app.post('/api/bots/:botId/test', requireAdminAuth, async (req, res) => {
-  try {
-    const bot = await db.getBot(req.params.botId);
-    if (!bot) return res.status(404).json({ ok: false, error: 'Không tìm thấy bot' });
+  const media = {
+    photo_url: message.photo?.url || message.photo_url || raw.photo_url || null,
+    sticker: message.sticker?.id || message.sticker_id || raw.sticker_id || null,
+    sticker_url: message.sticker?.url || message.sticker_url || null,
+    voice_url: message.voice?.url || message.voice_url || null,
+    file_url: message.file?.url || message.file_url || null,
+    file_name: message.file?.name || message.file_name || null,
+    file_size: message.file?.size || message.file_size || null,
+    link_url: message.link?.url || message.link_url || null,
+    title: message.link?.title || message.title || null,
+    description: message.link?.description || message.description || null,
+    thumbnail_url: message.link?.thumbnail_url || message.thumbnail_url || null
+  };
 
-    const targetScriptId = String(req.body?.scriptId || bot.active_script_id || '').trim();
-    if (!targetScriptId) return res.status(400).json({ ok: false, error: 'Bot chưa chọn hoặc bật kịch bản nào' });
+  const aliases = {
+    chat_text: 'message.text.received',
+    chat_photo: 'message.image.received',
+    chat_sticker: 'message.sticker.received',
+    chat_voice: 'message.voice.received',
+    chat_file: 'message.file.received',
+    chat_link: 'message.link.received'
+  };
 
-    const script = await db.getScript(targetScriptId);
-    if (!script) return res.status(404).json({ ok: false, error: `Không tìm thấy kịch bản "${targetScriptId}"` });
+  const eventName = type.includes('.') ? type : (aliases[type] || type);
 
-    const dryRun = req.body?.dryRun !== false;
-    const senderId = String(req.body?.senderId || 'user_test_8899');
-    const mockEvent = normalizeZaloEvent({
-      event_name: 'message.text.received',
-      message: {
-        message_id: `test_${Date.now()}`,
-        date: Date.now(),
-        message_type: 'CHAT_TEXT',
-        from: { id: senderId, display_name: req.body?.senderName || 'Tester', is_bot: false },
-        chat: { id: senderId, chat_type: req.body?.chatType || 'PRIVATE' },
-        text: String(req.body?.text || '/start')
+  return {
+    eventName,
+    messageType: message.message_type || raw.message_type || null,
+    messageId: String(
+      message.message_id ||
+      message.id ||
+      raw.message_id ||
+      root.message_id ||
+      raw.update_id ||
+      ''
+    ),
+    chatId: String(
+      chat.chat_id ||
+      chat.id ||
+      message.chat_id ||
+      raw.chat_id ||
+      root.chat_id ||
+      ''
+    ),
+    chatType: String(
+      chat.type ||
+      message.chat_type ||
+      raw.chat_type ||
+      'PRIVATE'
+    ).toUpperCase(),
+    senderId: String(
+      from.id ||
+      from.user_id ||
+      message.sender_id ||
+      raw.sender_id ||
+      root.sender_id ||
+      ''
+    ),
+    senderName: String(
+      from.display_name ||
+      from.name ||
+      message.sender_name ||
+      raw.sender_name ||
+      ''
+    ),
+    text: String(content || ''),
+    media,
+    isBot: Boolean(from.is_bot || raw.is_bot || false),
+    raw: root
+  };
+}
+
+async function runScript(bot, script, event, dryRun = false) {
+  const started = Date.now();
+  let outboundCalls = 0;
+  let replied = false;
+
+  const env = Object.freeze({ ...parseJson(bot.env_json, {}) });
+
+  const outbound = async (method, payload = {}) => {
+    outboundCalls++;
+
+    if (dryRun) {
+      return {
+        ok: true,
+        dry_run: true,
+        method,
+        payload
+      };
+    }
+
+    return zaloCall(bot, method, payload);
+  };
+
+  const api = {
+    getMe: () => zaloCall(bot, 'getMe', {}),
+    getUpdates: (opts = {}) => zaloCall(bot, 'getUpdates', opts),
+    setWebhook: (url, secret) =>
+      zaloCall(bot, 'setWebhook', {
+        url,
+        secret_token: secret
+      }),
+    testWebhook: () => zaloCall(bot, 'testWebhook', {}),
+    deleteWebhook: () => zaloCall(bot, 'deleteWebhook', {}),
+    getWebhookInfo: () => zaloCall(bot, 'getWebhookInfo', {}),
+
+    call: (method, payload = {}) => {
+      const allowed = new Set([
+        'sendMessage',
+        'sendPhoto',
+        'sendSticker',
+        'sendVoice',
+        'sendFile',
+        'sendChatAction',
+        'getMe',
+        'getWebhookInfo',
+        'setWebhook',
+        'deleteWebhook',
+        'testWebhook'
+      ]);
+
+      if (!allowed.has(String(method))) {
+        throw new Error('Zalo method không được cho phép');
       }
+
+      return outbound(String(method), payload);
+    },
+
+    sendMessage: (chatId, text, extra = {}) =>
+      outbound('sendMessage', {
+        chat_id: String(chatId),
+        text: truncate(text),
+        ...extra
+      }),
+
+    sendPhoto: (chatId, url, caption = '') =>
+      outbound('sendPhoto', {
+        chat_id: String(chatId),
+        photo: url,
+        caption: truncate(caption)
+      }),
+
+    sendSticker: (chatId, stickerId) =>
+      outbound('sendSticker', {
+        chat_id: String(chatId),
+        sticker: String(stickerId)
+      }),
+
+    sendVoice: (chatId, voiceUrl) =>
+      outbound('sendVoice', {
+        chat_id: String(chatId),
+        voice_url: voiceUrl
+      }),
+
+    sendFile: (chatId, url, fileName = '', caption = '') =>
+      outbound('sendFile', {
+        chat_id: String(chatId),
+        file_url: url,
+        file_name: truncate(fileName, 255),
+        caption: truncate(caption)
+      }),
+
+    sendChatAction: (chatId, action = 'typing') =>
+      outbound('sendChatAction', {
+        chat_id: String(chatId),
+        action
+      })
+  };
+
+  const kv = {
+    get: k => db.kvGet(bot.id, script.id, String(k)),
+    set: (k, v) => db.kvSet(bot.id, script.id, String(k), v),
+    del: k => db.kvDelete(bot.id, script.id, String(k)),
+    delete: k => db.kvDelete(bot.id, script.id, String(k))
+  };
+
+  const safeFetch = async (url, opts = {}) => {
+    const u = new URL(url);
+
+    if (u.protocol !== 'https:') {
+      throw new Error('Chỉ cho phép HTTPS');
+    }
+
+    const signal = AbortSignal.timeout(10000);
+    return fetch(u, { ...opts, signal });
+  };
+
+  const reply = async (text, extra = {}) => {
+    if (replied) {
+      return {
+        ok: true,
+        duplicate_reply_ignored: true
+      };
+    }
+
+    replied = true;
+    return api.sendMessage(event.chatId, text, extra);
+  };
+
+  const sandbox = {
+    api,
+    kv,
+    env,
+    event,
+    fetch: safeFetch,
+    http: Object.freeze({ fetch: safeFetch }),
+    console: Object.freeze({
+      log: (...a) => console.log('[SCRIPT]', ...a),
+      error: (...a) => console.error('[SCRIPT]', ...a)
+    }),
+    reply
+  };
+
+  const context = vm.createContext(sandbox, {
+    name: `bot-${bot.id}-script-${script.id}`,
+    codeGeneration: {
+      strings: false,
+      wasm: false
+    }
+  });
+
+  const wrapped = `(async () => {\n${script.code}\n})()`;
+
+  let timeout;
+
+  try {
+    const compiled = new vm.Script(wrapped, {
+      filename: `${script.id}.vm.js`
     });
 
-    const result = await runScriptInSandbox(bot, script, mockEvent, { dryRun });
+    const promise = compiled.runInContext(context, {
+      timeout: 5000,
+      breakOnSigint: true
+    });
+
+    await Promise.race([
+      promise,
+      new Promise((_, reject) => {
+        timeout = setTimeout(
+          () => reject(new Error('Async execution timeout (10s)')),
+          10000
+        );
+      })
+    ]);
+
     await db.addLog({
       bot_id: bot.id,
       script_id: script.id,
       script_title: script.title,
+      status: dryRun ? 'dry_run' : 'success',
+      duration_ms: Date.now() - started,
+      detail: { outboundCalls }
+    });
+
+    return {
+      ok: true,
+      outboundCalls,
+      duration_ms: Date.now() - started
+    };
+  } catch (e) {
+    await db.addLog({
+      bot_id: bot.id,
+      script_id: script.id,
+      script_title: script.title,
+      status: 'error',
+      duration_ms: Date.now() - started,
+      detail: {
+        error: String(e.message || e),
+        outboundCalls
+      }
+    });
+
+    throw e;
+  } finally {
+    if (timeout) clearTimeout(timeout);
+  }
+}
+
+async function handleWebhook(req, res, botId) {
+  try {
+    const bot = await db.getBot(botId);
+
+    if (
+      !bot ||
+      !timingSafeEqualString(
+        req.get('x-bot-api-secret-token') || '',
+        bot.secret_token || ''
+      )
+    ) {
+      return res.status(401).json({ ok: false });
+    }
+
+    const event = normalizeEvent(req.body);
+
+    res.status(200).json({ ok: true });
+
+    setImmediate(async () => {
+      try {
+        if (event.isBot || !event.chatId) return;
+
+        const key = event.messageId ||
+          crypto.createHash('sha256')
+            .update(JSON.stringify(req.body))
+            .digest('hex');
+
+        const now = Date.now();
+
+        for (const [k, t] of seenMessages) {
+          if (now - t > DEDUPE_TTL) seenMessages.delete(k);
+        }
+
+        if (seenMessages.has(`${botId}:${key}`)) return;
+
+        seenMessages.set(`${botId}:${key}`, now);
+
+        if (seenMessages.size > 500) {
+          seenMessages.delete(seenMessages.keys().next().value);
+        }
+
+        if (!bot.enabled) return;
+
+        if (
+          OWNER_ADMIN_UID &&
+          event.senderId === OWNER_ADMIN_UID &&
+          event.text.trim() === '/scripts'
+        ) {
+          const scripts = (await db.all('scripts'))
+            .filter(s => s.bot_id === botId);
+
+          const lines = scripts.map(s =>
+            `${s.id === bot.active_script_id ? '[ĐANG BẬT] ' : '[TẮT] '}${s.title} (${s.id})`
+          );
+
+          await zaloCall(bot, 'sendMessage', {
+            chat_id: event.chatId,
+            text: truncate(lines.join('\n') || 'Chưa có script.')
+          });
+
+          return;
+        }
+
+        if (
+          OWNER_ADMIN_UID &&
+          event.senderId === OWNER_ADMIN_UID &&
+          event.text.trim().startsWith('/switch ')
+        ) {
+          const id = event.text.trim().slice(8).trim();
+          const s = await db.getScript(id);
+
+          if (s && s.bot_id === botId) {
+            await db.setActiveScript(botId, id);
+
+            await zaloCall(bot, 'sendMessage', {
+              chat_id: event.chatId,
+              text: `Đã bật script: ${s.title}`
+            });
+          } else {
+            await zaloCall(bot, 'sendMessage', {
+              chat_id: event.chatId,
+              text: 'Không tìm thấy script thuộc bot này.'
+            });
+          }
+
+          return;
+        }
+
+        if (!bot.active_script_id) return;
+
+        const script = await db.getScript(bot.active_script_id);
+
+        if (!script || script.bot_id !== botId) return;
+
+        await runScript(bot, script, event, false);
+      } catch (e) {
+        console.error(`[WEBHOOK ${botId}]`, e);
+      }
+    });
+  } catch (e) {
+    console.error('Webhook ingress error:', e);
+
+    if (!res.headersSent) {
+      res.status(500).json({ ok: false });
+    }
+  }
+}
+
+async function handleMoneyReceived(req, res, botId = 'default') {
+  const started = Date.now();
+
+  try {
+    const bot = await db.getBot(botId);
+
+    if (!bot || !bot.enabled) {
+      return res.status(404).json({
+        ok: false,
+        error: 'Bot not found or disabled'
+      });
+    }
+
+    const secret = req.get('x-webhook-secret') || '';
+    const expected = BANK_WEBHOOK_SECRET || bot.secret_token || '';
+
+    if (!expected || !timingSafeEqualString(secret, expected)) {
+      return res.status(401).json({
+        ok: false,
+        error: 'Invalid webhook secret'
+      });
+    }
+
+    const body = req.body || {};
+    const txId = String(body.txId || '').trim();
+    const amount = Number(body.parsed?.amount);
+
+    if (
+      !txId ||
+      txId.length > 128 ||
+      !Number.isSafeInteger(amount) ||
+      amount <= 0
+    ) {
+      return res.status(400).json({
+        ok: false,
+        error: 'Invalid payload or amount <= 0'
+      });
+    }
+
+    if (
+      processedTxCache.has(`${botId}:${txId}`) ||
+      processingTx.has(`${botId}:${txId}`)
+    ) {
+      return res.status(200).json({
+        ok: true,
+        txId,
+        duplicate: true
+      });
+    }
+
+    const transaction = {
+      txId,
+      amount,
+      orderCode: String(body.parsed?.orderCode || ''),
+      packageName: String(body.packageName || ''),
+      title: String(body.title || ''),
+      content: truncate(body.content || '', MAX_TEXT),
+      timestamp: String(body.timestamp || Date.now())
+    };
+
+    const claimed = await db.claimTransaction(botId, txId, transaction);
+
+    if (!claimed) {
+      processedTxCache.set(`${botId}:${txId}`, Date.now());
+
+      return res.status(200).json({
+        ok: true,
+        txId,
+        duplicate: true
+      });
+    }
+
+    processingTx.add(`${botId}:${txId}`);
+
+    const recipientUid = String(
+      parseJson(bot.env_json, {}).ALERT_ADMIN_UID ||
+      OWNER_ADMIN_UID ||
+      'fddd835f9800715e2811'
+    );
+
+    let zaloSent = false;
+    let scriptExecuted = false;
+
+    const alertText = [
+      '💰 BIẾN ĐỘNG SỐ DƯ',
+      `Số tiền: +${amount.toLocaleString('vi-VN')} VNĐ`,
+      `Mã đơn: ${transaction.orderCode || 'Không có'}`,
+      `Nguồn: ${transaction.packageName || transaction.title || 'Không rõ'}`,
+      `Thời gian: ${transaction.timestamp}`,
+      `Nội dung: ${transaction.content}`
+    ].join('\n');
+
+    try {
+      await zaloCall(bot, 'sendMessage', {
+        chat_id: recipientUid,
+        text: truncate(alertText)
+      });
+
+      zaloSent = true;
+    } catch (e) {
+      await db.kvDelete(
+        botId,
+        SYSTEM_KV_SCRIPT_ID,
+        `tx:${txId}`
+      );
+
+      return res.status(502).json({
+        ok: false,
+        error: 'Failed to deliver message to Zalo Bot API'
+      });
+    }
+
+    const script = bot.active_script_id
+      ? await db.getScript(bot.active_script_id)
+      : null;
+
+    if (script && script.bot_id === botId) {
+      const event = {
+        eventName: 'MONEY_RECEIVED',
+        messageType: 'MONEY_RECEIVED',
+        messageId: `money-${txId}`,
+        chatId: recipientUid,
+        chatType: 'PRIVATE',
+        senderId: recipientUid,
+        senderName: 'Bank Watcher',
+        text: alertText,
+        media: {},
+        money: transaction,
+        isBot: false,
+        raw: body
+      };
+
+      try {
+        await runScript(bot, script, event, false);
+        scriptExecuted = true;
+      } catch (e) {
+        console.error('[MONEY SCRIPT]', e.message);
+      }
+    }
+
+    processedTxCache.set(`${botId}:${txId}`, Date.now());
+
+    while (processedTxCache.size > 1000) {
+      processedTxCache.delete(
+        processedTxCache.keys().next().value
+      );
+    }
+
+    await db.addLog({
+      bot_id: botId,
+      script_id: script?.id || null,
+      script_title: 'Bank Money Received Hook',
       status: 'success',
-      duration_ms: result.duration_ms,
-      detail: `[TEST dryRun=${dryRun}] Calls: ${result.outboundCalls.length}`
+      duration_ms: Date.now() - started,
+      detail: {
+        txId,
+        amount,
+        orderCode: transaction.orderCode,
+        zaloSent,
+        scriptExecuted
+      }
     });
 
-    res.json({ ok: true, dryRun, ...result });
-  } catch (err) {
-    res.status(400).json({ ok: false, error: err.message });
-  }
-});
-
-app.get('/api/kv/:botId/:scriptId', requireAdminAuth, async (req, res) => {
-  try {
-    const items = await db.kvList(req.params.botId, req.params.scriptId);
-    res.json({ ok: true, items });
-  } catch (err) {
-    res.status(500).json({ ok: false, error: err.message });
-  }
-});
-
-app.delete('/api/kv/:botId/:scriptId/:key', requireAdminAuth, async (req, res) => {
-  try {
-    await db.kvDel(req.params.botId, req.params.scriptId, req.params.key);
-    res.json({ ok: true });
-  } catch (err) {
-    res.status(500).json({ ok: false, error: err.message });
-  }
-});
-
-app.get('/api/backup', requireAdminAuth, async (req, res) => {
-  try {
-    const backup = await db.exportBackup();
-    res.json(backup);
-  } catch (err) {
-    res.status(500).json({ ok: false, error: err.message });
-  }
-});
-
-app.post('/api/restore', requireAdminAuth, async (req, res) => {
-  try {
-    await db.importBackup(req.body);
-    res.json({ ok: true });
-  } catch (err) {
-    res.status(400).json({ ok: false, error: err.message });
-  }
-});
-
-db.init()
-  .then(() => {
-    app.listen(PORT, () => {
-      console.log(`[ZALO-VM-RUNNER] Running on http://localhost:${PORT} | Storage: ${db.getModeLabel()}`);
+    return res.status(200).json({
+      ok: true,
+      txId,
+      duplicate: false,
+      zaloSent,
+      scriptExecuted
     });
-  })
-  .catch((err) => {
-    console.error('[FATAL] Không thể khởi tạo lưu trữ:', err);
-    process.exit(1);
+  } catch (e) {
+    console.error('[MONEY RECEIVED]', e);
+
+    return res.status(500).json({
+      ok: false,
+      error: 'Internal server error'
+    });
+  } finally {
+    const txId = String(req.body?.txId || '');
+
+    if (txId) {
+      processingTx.delete(`${botId}:${txId}`);
+    }
+  }
+}
+
+app.post('/api/money-received', (req, res) =>
+  handleMoneyReceived(req, res, 'default')
+);
+
+app.post('/api/money-received/:botId', (req, res) =>
+  handleMoneyReceived(req, res, req.params.botId)
+);
+
+app.get('/health', async (_req, res) => {
+  res.json({
+    ok: true,
+    uptime: process.uptime(),
+    storage: pool ? 'postgres' : 'json',
+    version: '3.0.0'
   });
+});
+
+app.post('/webhook', (req, res) =>
+  handleWebhook(req, res, 'default')
+);
+
+app.post('/webhook/:botId', (req, res) =>
+  handleWebhook(req, res, req.params.botId)
+);
+
+// Admin API
+app.use('/api', adminAuth);
+
+app.get('/api/overview', async (req, res) => {
+  const bots = await db.all('bots');
+  const botId = req.query.botId || bots[0]?.id;
+
+  const scripts = (await db.all('scripts'))
+    .filter(s => s.bot_id === botId);
+
+  const logs = (await db.all('execution_logs'))
+    .filter(l => l.bot_id === botId)
+    .slice(0, 100);
+
+  res.json({
+    ok: true,
+    bots,
+    scripts,
+    logs,
+    selectedBotId: botId,
+    storage: pool ? 'postgres' : 'json'
+  });
+});
+
+app.post('/api/bots', async (req, res) => {
+  const x = req.body || {};
+  const id = x.id || `bot_${crypto.randomBytes(5).toString('hex')}`;
+
+  if (!safeId(id)) {
+    return res.status(400).json({
+      ok: false,
+      error: 'bot id chỉ gồm chữ, số, _ hoặc -; tối đa 64 ký tự'
+    });
+  }
+
+  const old = await db.getBot(id);
+
+  const b = {
+    id,
+    name: truncate(x.name || id, 100),
+    bot_token: String(x.bot_token ?? old?.bot_token ?? ''),
+    secret_token: String(
+      x.secret_token ??
+      old?.secret_token ??
+      crypto.randomBytes(24).toString('hex')
+    ),
+    active_script_id: old?.active_script_id || null,
+    enabled: x.enabled !== false,
+    env_json: parseJson(x.env_json ?? old?.env_json ?? {}, {})
+  };
+
+  if (b.secret_token.length < 8 || b.secret_token.length > 256) {
+    return res.status(400).json({
+      ok: false,
+      error: 'secret_token phải dài 8–256 ký tự'
+    });
+  }
+
+  await db.saveBot(b);
+
+  res.json({
+    ok: true,
+    bot: {
+      ...b,
+      bot_token: b.bot_token ? '[configured]' : ''
+    }
+  });
+});
+
+app.delete('/api/bots/:botId', async (req, res) => {
+  if (req.params.botId === 'default') {
+    return res.status(400).json({
+      ok: false,
+      error: 'Không xóa bot default'
+    });
+  }
+
+  await db.deleteBot(req.params.botId);
+  res.json({ ok: true });
+});
+
+app.post('/api/bots/:botId/zalo-sync', async (req, res) => {
+  const bot = await db.getBot(req.params.botId);
+
+  if (!bot) {
+    return res.status(404).json({
+      ok: false,
+      error: 'Bot not found'
+    });
+  }
+
+  const base = PUBLIC_URL || `${req.protocol}://${req.get('host')}`;
+
+  if (!base.startsWith('https://')) {
+    return res.status(400).json({
+      ok: false,
+      error: 'PUBLIC_URL phải là HTTPS public trên production'
+    });
+  }
+
+  const me = await zaloCall(bot, 'getMe', {});
+
+  const webhook = await zaloCall(bot, 'setWebhook', {
+    url: `${base}/webhook/${encodeURIComponent(bot.id)}`,
+    secret_token: bot.secret_token
+  });
+
+  res.json({ ok: true, me, webhook });
+});
+
+app.post('/api/scripts', async (req, res) => {
+  const x = req.body || {};
+
+  if (!safeId(x.bot_id) || !x.title || typeof x.code !== 'string') {
+    return res.status(400).json({
+      ok: false,
+      error: 'Thiếu bot_id/title/code'
+    });
+  }
+
+  const bot = await db.getBot(x.bot_id);
+
+  if (!bot) {
+    return res.status(404).json({
+      ok: false,
+      error: 'Bot not found'
+    });
+  }
+
+  const id = x.id || `scr_${crypto.randomBytes(5).toString('hex')}`;
+
+  if (!safeId(id)) {
+    return res.status(400).json({
+      ok: false,
+      error: 'Script id không hợp lệ'
+    });
+  }
+
+  if (x.code.length > 100000) {
+    return res.status(413).json({
+      ok: false,
+      error: 'Script quá 100KB'
+    });
+  }
+
+  const script = await db.saveScript({
+    id,
+    bot_id: x.bot_id,
+    title: truncate(x.title, 120),
+    description: truncate(x.description || '', 500),
+    code: x.code
+  });
+
+  res.json({ ok: true, script });
+});
+
+app.delete('/api/scripts/:scriptId', async (req, res) => {
+  await db.deleteScript(req.params.scriptId);
+  res.json({ ok: true });
+});
+
+app.post('/api/bots/:botId/activate', async (req, res) => {
+  const b = await db.setActiveScript(
+    req.params.botId,
+    req.body?.scriptId
+  );
+
+  res.json({ ok: true, bot: b });
+});
+
+app.post('/api/bots/:botId/test', async (req, res) => {
+  const bot = await db.getBot(req.params.botId);
+
+  if (!bot) {
+    return res.status(404).json({
+      ok: false,
+      error: 'Bot not found'
+    });
+  }
+
+  const script = req.body?.scriptId
+    ? await db.getScript(req.body.scriptId)
+    : await db.getScript(bot.active_script_id);
+
+  if (!script || script.bot_id !== bot.id) {
+    return res.status(404).json({
+      ok: false,
+      error: 'Script not found'
+    });
+  }
+
+  const event = {
+    eventName: 'message.text.received',
+    messageType: 'CHAT_TEXT',
+    messageId: 'dry-run',
+    chatId: String(req.body.chatId || 'dry-run-chat'),
+    chatType: String(req.body.chatType || 'PRIVATE'),
+    senderId: String(req.body.senderId || 'dry-run-user'),
+    senderName: 'Dry Run',
+    text: String(req.body.text || 'Xin chào'),
+    media: {},
+    isBot: false,
+    raw: {}
+  };
+
+  try {
+    res.json({
+      ok: true,
+      result: await runScript(
+        bot,
+        script,
+        event,
+        req.body?.dryRun !== false
+      )
+    });
+  } catch (e) {
+    res.status(400).json({
+      ok: false,
+      error: e.message
+    });
+  }
+});
+
+app.get('/api/kv/:botId/:scriptId', async (req, res) => {
+  res.json({
+    ok: true,
+    items: await db.kvList(
+      req.params.botId,
+      req.params.scriptId
+    )
+  });
+});
+
+app.delete('/api/kv/:botId/:scriptId/:key', async (req, res) => {
+  await db.kvDelete(
+    req.params.botId,
+    req.params.scriptId,
+    req.params.key
+  );
+
+  res.json({ ok: true });
+});
+
+app.get('/api/backup', async (_req, res) => {
+  res.setHeader(
+    'content-disposition',
+    'attachment; filename="zalo-bot-backup.json"'
+  );
+
+  res.json(await db.backup());
+});
+
+app.post('/api/restore', async (req, res) => {
+  const x = req.body;
+
+  if (
+    !x ||
+    !Array.isArray(x.bots) ||
+    !Array.isArray(x.scripts) ||
+    !Array.isArray(x.kv_store)
+  ) {
+    return res.status(400).json({
+      ok: false,
+      error: 'Backup payload không hợp lệ'
+    });
+  }
+
+  // Restore is merge/upsert; secrets and tokens remain sensitive.
+  // Validate IDs before writing.
+  for (const b of x.bots) {
+    if (!safeId(b.id) || !b.secret_token) continue;
+
+    await db.saveBot({
+      ...b,
+      env_json: parseJson(b.env_json, {})
+    });
+  }
+
+  for (const s of x.scripts) {
+    if (
+      !safeId(s.id) ||
+      !safeId(s.bot_id) ||
+      typeof s.code !== 'string' ||
+      !(await db.getBot(s.bot_id))
+    ) {
+      continue;
+    }
+
+    await db.saveScript(s);
+  }
+
+  for (const k of x.kv_store) {
+    if (
+      safeId(k.bot_id) &&
+      safeId(k.script_id) &&
+      typeof k.k === 'string'
+    ) {
+      await db.kvSet(k.bot_id, k.script_id, k.k, k.v);
+    }
+  }
+
+  res.json({ ok: true });
+});
+
+const dashboard = String.raw`<!doctype html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Zalo Bot Runner</title>
+<style>
+:root{
+  color-scheme:dark;
+  --bg:#0b1020;
+  --panel:#121a2b;
+  --line:#26344d;
+  --muted:#9aabc4;
+  --text:#edf3ff;
+  --blue:#6d9eff;
+  --green:#45c99a;
+  --red:#ff7373
+}
+*{box-sizing:border-box}
+body{
+  margin:0;
+  background:var(--bg);
+  color:var(--text);
+  font:14px system-ui,Segoe UI,sans-serif
+}
+header{
+  padding:18px 22px;
+  border-bottom:1px solid var(--line);
+  display:flex;
+  gap:12px;
+  align-items:center;
+  justify-content:space-between;
+  flex-wrap:wrap
+}
+h1{font-size:19px;margin:0}
+main{
+  max-width:1300px;
+  margin:auto;
+  padding:18px;
+  display:grid;
+  grid-template-columns:300px 1fr;
+  gap:16px
+}
+.panel{
+  background:var(--panel);
+  border:1px solid var(--line);
+  border-radius:12px;
+  padding:14px;
+  min-width:0
+}
+.stack{display:grid;gap:10px}
+.row{
+  display:flex;
+  gap:8px;
+  align-items:center;
+  flex-wrap:wrap
+}
+input,textarea,select{
+  width:100%;
+  background:#0a1221;
+  color:var(--text);
+  border:1px solid var(--line);
+  border-radius:8px;
+  padding:10px;
+  font:inherit
+}
+textarea{
+  min-height:190px;
+  resize:vertical;
+  font:13px ui-monospace,monospace
+}
+button{
+  background:#284d88;
+  color:white;
+  border:0;
+  border-radius:8px;
+  padding:9px 12px;
+  font-weight:650;
+  cursor:pointer
+}
+button.secondary{background:#26344d}
+button.danger{background:#853e4a}
+.muted{color:var(--muted)}
+.item{
+  padding:10px;
+  border:1px solid var(--line);
+  border-radius:8px;
+  cursor:pointer;
+  margin-top:8px
+}
+.item.active{
+  border-color:var(--blue);
+  background:#172642
+}
+.tabs{
+  display:flex;
+  gap:8px;
+  flex-wrap:wrap;
+  margin-bottom:12px
+}
+.tab{background:#202c41}
+.tab.on{background:#315b9a}
+.hidden{display:none}
+.status{color:var(--green)}
+pre{
+  white-space:pre-wrap;
+  overflow-wrap:anywhere;
+  background:#0a1221;
+  padding:10px;
+  border-radius:8px;
+  max-height:260px;
+  overflow:auto
+}
+.grid2{
+  display:grid;
+  grid-template-columns:1fr 1fr;
+  gap:10px
+}
+@media(max-width:800px){
+  main{
+    grid-template-columns:1fr;
+    padding:10px
+  }
+  .grid2{grid-template-columns:1fr}
+}
+</style>
+</head>
+<body>
+<header>
+  <div>
+    <h1>🤖 Zalo Bot Runner <span class="muted">v3.0.0</span></h1>
+    <div class="muted">
+      Multi-Bot · Multi-Script · Webhook · VM Runner · Bank Hook
+    </div>
+  </div>
+
+  <div class="row">
+    <input id="key" placeholder="ADMIN_PASS" style="width:210px">
+    <button onclick="saveKey()">Kết nối</button>
+    <button class="secondary" onclick="backup()">Backup JSON</button>
+  </div>
+</header>
+
+<main>
+  <aside class="panel">
+    <div class="row" style="justify-content:space-between">
+      <b>Danh sách Bot</b>
+      <button onclick="newBot()">+ Bot</button>
+    </div>
+
+    <div id="bots"></div>
+
+    <hr style="border-color:var(--line);margin:16px 0">
+
+    <b>Script</b>
+    <div id="scripts"></div>
+
+    <button
+      style="width:100%;margin-top:10px"
+      onclick="newScript()"
+    >+ Tạo script</button>
+  </aside>
+
+  <section class="panel">
+    <div class="tabs">
+      <button class="tab on" data-tab="editor"
+        onclick="tab('editor',this)">Code Editor</button>
+
+      <button class="tab" data-tab="bot"
+        onclick="tab('bot',this)">Cấu hình Bot</button>
+
+      <button class="tab" data-tab="test"
+        onclick="tab('test',this)">Dry Run</button>
+
+      <button class="tab" data-tab="logs"
+        onclick="tab('logs',this)">Logs</button>
+
+      <button class="tab" data-tab="kv"
+        onclick="tab('kv',this)">KV</button>
+    </div>
+
+    <div id="notice" class="muted">Chưa kết nối.</div>
+
+    <div id="editor" class="stack">
+      <div class="grid2">
+        <input id="scriptTitle" placeholder="Tên script">
+        <input id="scriptId" placeholder="Script ID (tự tạo nếu trống)">
+      </div>
+
+      <input id="scriptDesc" placeholder="Mô tả">
+
+      <textarea
+        id="code"
+        spellcheck="false"
+        placeholder="// event, api, kv, env, fetch, reply được cung cấp"
+      ></textarea>
+
+      <div class="row">
+        <button onclick="saveScript()">Lưu script</button>
+        <button class="secondary" onclick="activate()">Kích hoạt</button>
+        <button class="danger" onclick="deleteScript()">Xóa script</button>
+      </div>
+
+      <div class="muted">
+        SDK: api.sendMessage(chatId,text), api.sendPhoto(...),
+        api.sendSticker(...), api.sendFile(...), api.sendVoice(...),
+        api.sendChatAction(...), kv.get/set/delete, reply(text).
+        Chỉ chạy script do bạn tin cậy.
+      </div>
+    </div>
+
+    <div id="bot" class="stack hidden">
+      <input id="botId" placeholder="Bot ID">
+      <input id="botName" placeholder="Tên Bot">
+      <input id="botToken" placeholder="Zalo Bot Token">
+      <input id="secretToken" placeholder="Webhook secret (8–256 ký tự)">
+
+      <textarea
+        id="envJson"
+        placeholder='{"GEMINI_API_KEY":"..."}'
+        style="min-height:90px"
+      ></textarea>
+
+      <label>
+        <input
+          type="checkbox"
+          id="botEnabled"
+          checked
+          style="width:auto"
+        >
+        Bot đang bật
+      </label>
+
+      <div class="row">
+        <button onclick="saveBot()">Lưu cấu hình</button>
+        <button class="secondary" onclick="syncBot()">Zalo Sync</button>
+        <button class="danger" onclick="deleteBot()">Xóa Bot</button>
+      </div>
+
+      <div class="muted">
+        Webhook: <code>/webhook/&lt;botId&gt;</code>.
+        Không chia sẻ Token hoặc Admin Key.
+      </div>
+    </div>
+
+    <div id="test" class="stack hidden">
+      <textarea
+        id="testText"
+        style="min-height:100px"
+        placeholder="Nội dung giả lập"
+      ></textarea>
+
+      <input id="testChat" placeholder="Chat ID giả lập (tùy chọn)">
+
+      <label>
+        <input
+          type="checkbox"
+          id="dryRun"
+          checked
+          style="width:auto"
+        >
+        Dry Run (chặn gửi thật)
+      </label>
+
+      <button onclick="runTest()">Chạy thử</button>
+      <pre id="testResult"></pre>
+    </div>
+
+    <div id="logs" class="stack hidden">
+      <button onclick="refresh()">Tải logs</button>
+      <pre id="logResult"></pre>
+    </div>
+
+    <div id="kv" class="stack hidden">
+      <button onclick="loadKv()">Tải KV</button>
+      <pre id="kvResult"></pre>
+    </div>
+  </section>
+</main>
+
+<script>
+let K = sessionStorage.getItem('zbr_key') || '';
+let data = null;
+let botId = 'default';
+let scriptId = null;
+
+const $ = id => document.getElementById(id);
+
+function saveKey() {
+  K = $('key').value.trim();
+  sessionStorage.setItem('zbr_key', K);
+  refresh();
+}
+
+async function req(url, method = 'GET', body) {
+  const r = await fetch(url, {
+    method,
+    headers: {
+      'content-type': 'application/json',
+      'x-admin-key': K
+    },
+    body: body === undefined ? undefined : JSON.stringify(body)
+  });
+
+  const j = await r.json().catch(() => ({
+    error: 'Invalid response'
+  }));
+
+  if (!r.ok) throw Error(j.error || r.statusText);
+
+  return j;
+}
+
+function msg(s) {
+  $('notice').textContent = s;
+}
+
+async function refresh() {
+  try {
+    if (K) $('key').value = K;
+
+    data = await req(
+      '/api/overview?botId=' + encodeURIComponent(botId)
+    );
+
+    botId = data.selectedBotId || botId;
+
+    render();
+    msg('Đã kết nối · ' + data.storage);
+  } catch (e) {
+    msg('Lỗi: ' + e.message);
+  }
+}
+
+function render() {
+  $('bots').innerHTML = '';
+
+  for (const b of data.bots) {
+    const d = document.createElement('div');
+
+    d.className = 'item ' + (b.id === botId ? 'active' : '');
+    d.textContent =
+      (b.enabled ? '🟢 ' : '⚪ ') + b.name + ' · ' + b.id;
+
+    d.onclick = () => {
+      botId = b.id;
+      scriptId = null;
+      refresh();
+    };
+
+    $('bots').append(d);
+  }
+
+  $('scripts').innerHTML = '';
+
+  for (const s of data.scripts) {
+    const d = document.createElement('div');
+
+    d.className = 'item ' + (s.id === scriptId ? 'active' : '');
+
+    d.textContent =
+      (s.id === data.bots.find(b => b.id === botId)?.active_script_id
+        ? '▶ '
+        : '') +
+      s.title +
+      ' · ' +
+      s.id;
+
+    d.onclick = () => selectScript(s);
+
+    $('scripts').append(d);
+  }
+
+  $('logResult').textContent = JSON.stringify(data.logs, null, 2);
+
+  const b = data.bots.find(x => x.id === botId);
+
+  if (b) fillBot(b);
+}
+
+function selectScript(s) {
+  scriptId = s.id;
+  $('scriptId').value = s.id;
+  $('scriptTitle').value = s.title;
+  $('scriptDesc').value = s.description || '';
+  $('code').value = s.code;
+  render();
+}
+
+function fillBot(b) {
+  $('botId').value = b.id;
+  $('botName').value = b.name;
+  $('botToken').value = '';
+
+  $('botToken').placeholder = b.bot_token
+    ? 'Token đã lưu (để trống để giữ nguyên)'
+    : 'Zalo Bot Token';
+
+  $('secretToken').value = b.secret_token;
+  $('envJson').value = JSON.stringify(b.env_json || {}, null, 2);
+  $('botEnabled').checked = b.enabled;
+}
+
+function tab(id, el) {
+  document.querySelectorAll('[data-tab]').forEach(x => {
+    x.classList.remove('on');
+  });
+
+  el.classList.add('on');
+
+  ['editor', 'bot', 'test', 'logs', 'kv'].forEach(x => {
+    $(x).classList.toggle('hidden', x !== id);
+  });
+}
+
+async function newBot() {
+  const id = prompt('Bot ID (a-z, 0-9, _ -):');
+
+  if (!id) return;
+
+  await req('/api/bots', 'POST', {
+    id,
+    name: id,
+    bot_token: '',
+    secret_token: crypto.randomUUID().replaceAll('-', ''),
+    enabled: true,
+    env_json: {}
+  });
+
+  botId = id;
+  refresh();
+}
+
+function newScript() {
+  scriptId = null;
+  $('scriptId').value = '';
+  $('scriptTitle').value = '';
+  $('scriptDesc').value = '';
+
+  $('code').value =
+    '// Ví dụ:\nawait reply("Xin chào! Tôi là bot.");';
+}
+
+async function saveScript() {
+  const j = await req('/api/scripts', 'POST', {
+    id: $('scriptId').value || undefined,
+    bot_id: botId,
+    title: $('scriptTitle').value,
+    description: $('scriptDesc').value,
+    code: $('code').value
+  });
+
+  scriptId = j.script.id;
+  $('scriptId').value = scriptId;
+
+  msg('Đã lưu script ' + scriptId);
+  await refresh();
+}
+
+async function activate() {
+  if (!scriptId) {
+    throw msg('Hãy lưu script trước');
+  }
+
+  await req('/api/bots/' + botId + '/activate', 'POST', {
+    scriptId
+  });
+
+  msg('Đã kích hoạt');
+  refresh();
+}
+
+async function deleteScript() {
+  if (!scriptId || !confirm('Xóa script?')) return;
+
+  await req('/api/scripts/' + scriptId, 'DELETE');
+
+  scriptId = null;
+  newScript();
+  refresh();
+}
+
+async function saveBot() {
+  let env;
+
+  try {
+    env = JSON.parse($('envJson').value || '{}');
+  } catch {
+    throw msg('env_json không hợp lệ');
+  }
+
+  const old = data.bots.find(x => x.id === botId);
+
+  await req('/api/bots', 'POST', {
+    id: $('botId').value,
+    name: $('botName').value,
+    bot_token: $('botToken').value || old?.bot_token || '',
+    secret_token: $('secretToken').value,
+    enabled: $('botEnabled').checked,
+    env_json: env
+  });
+
+  botId = $('botId').value;
+
+  msg('Đã lưu bot');
+  refresh();
+}
+
+async function syncBot() {
+  try {
+    const j = await req(
+      '/api/bots/' + botId + '/zalo-sync',
+      'POST',
+      {}
+    );
+
+    msg(
+      'Zalo Sync thành công: ' +
+      JSON.stringify(j.webhook?.result?.verification || j.webhook)
+    );
+  } catch (e) {
+    msg('Sync lỗi: ' + e.message);
+  }
+}
+
+async function deleteBot() {
+  if (
+    botId === 'default' ||
+    !confirm('Xóa bot và toàn bộ script/KV/log?')
+  ) {
+    return;
+  }
+
+  await req('/api/bots/' + botId, 'DELETE');
+
+  botId = 'default';
+  refresh();
+}
+
+async function runTest() {
+  try {
+    $('testResult').textContent = JSON.stringify(
+      await req('/api/bots/' + botId + '/test', 'POST', {
+        scriptId,
+        text: $('testText').value,
+        chatId: $('testChat').value,
+        dryRun: $('dryRun').checked
+      }),
+      null,
+      2
+    );
+  } catch (e) {
+    $('testResult').textContent = e.message;
+  }
+}
+
+async function loadKv() {
+  $('kvResult').textContent = JSON.stringify(
+    await req('/api/kv/' + botId + '/' + scriptId),
+    null,
+    2
+  );
+}
+
+async function backup() {
+  try {
+    const r = await fetch('/api/backup', {
+      headers: { 'x-admin-key': K }
+    });
+
+    if (!r.ok) throw Error('Backup failed');
+
+    const blob = await r.blob();
+    const a = document.createElement('a');
+
+    a.href = URL.createObjectURL(blob);
+    a.download = 'zalo-bot-backup.json';
+    a.click();
+
+    URL.revokeObjectURL(a.href);
+  } catch (e) {
+    msg(e.message);
+  }
+}
+
+if (K) refresh();
+</script>
+</body>
+</html>`;
+
+app.get('/', (_req, res) => {
+  res.type('html').send(dashboard);
+});
+
+app.use((err, _req, res, _next) => {
+  console.error(err);
+
+  res.status(500).json({
+    ok: false,
+    error: 'Internal server error'
+  });
+});
+
+(async () => {
+  await db.init();
+
+  app.listen(PORT, '0.0.0.0', () => {
+    console.log(
+      `Zalo Bot Runner v3.0.0 listening on ${PORT}; storage=${pool ? 'postgres' : 'json'}`
+    );
+  });
+})().catch(e => {
+  console.error('Startup failed:', e);
+  process.exit(1);
+});
+
+process.on('SIGTERM', async () => {
+  try {
+    if (pool) await pool.end();
+  } finally {
+    process.exit(0);
+  }
+});
