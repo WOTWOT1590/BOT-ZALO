@@ -444,6 +444,7 @@ function createPgStorage(connectionString) {
       }
 
       await pool.query(SCHEMA);
+      await pool.query('ALTER TABLE execution_logs ALTER COLUMN created_at SET DEFAULT NOW()').catch(() => {});
       const { rows } = await pool.query('SELECT COUNT(*)::int AS cnt FROM bots');
       if (rows[0].cnt === 0) {
         const defaults = createDefaultJsonData();
@@ -472,7 +473,16 @@ function createPgStorage(connectionString) {
     },
     async upsertBot(input) {
       const existing = await this.getBot(input.id);
+      const normalizeEnv = (val, fallback = '{}') => {
+        if (val === undefined || val === null) return fallback;
+        if (typeof val === 'object') return JSON.stringify(val, null, 2);
+        const s = String(val).trim();
+        if (!s || s === '[object Object]') return fallback;
+        JSON.parse(s); // validate JSON
+        return s;
+      };
       if (existing) {
+        const existingEnv = typeof existing.env_json === 'object' ? JSON.stringify(existing.env_json, null, 2) : (existing.env_json || '{}');
         const { rows } = await pool.query(
           `UPDATE bots
            SET name = $2, bot_token = $3, secret_token = $4, active_script_id = $5,
@@ -485,7 +495,7 @@ function createPgStorage(connectionString) {
             input.secret_token !== undefined ? input.secret_token : existing.secret_token,
             input.active_script_id !== undefined ? input.active_script_id : existing.active_script_id,
             input.enabled !== undefined ? Boolean(input.enabled) : existing.enabled,
-            input.env_json !== undefined ? input.env_json : existing.env_json,
+            normalizeEnv(input.env_json, existingEnv),
           ]
         );
         return rows[0];
@@ -500,7 +510,7 @@ function createPgStorage(connectionString) {
           input.secret_token || 'zalo-secret-2026',
           input.active_script_id || '',
           input.enabled !== undefined ? Boolean(input.enabled) : true,
-          input.env_json || '{}',
+          normalizeEnv(input.env_json, '{}'),
         ]
       );
       return rows[0];
@@ -586,8 +596,8 @@ function createPgStorage(connectionString) {
     },
     async addLog(entry) {
       const { rows } = await pool.query(
-        `INSERT INTO execution_logs (bot_id, script_id, script_title, status, duration_ms, detail)
-         VALUES ($1, $2, $3, $4, $5, $6) RETURNING *`,
+        `INSERT INTO execution_logs (bot_id, script_id, script_title, status, duration_ms, detail, created_at)
+         VALUES ($1, $2, $3, $4, $5, $6, NOW()) RETURNING *`,
         [
           entry.bot_id,
           entry.script_id || '',
@@ -935,7 +945,9 @@ async function executeScriptInVm({ storage, bot, script, event, dryRun = false }
 
   let parsedEnv = {};
   try {
-    parsedEnv = bot.env_json ? JSON.parse(bot.env_json) : {};
+    parsedEnv = typeof bot.env_json === 'string'
+      ? (bot.env_json ? JSON.parse(bot.env_json) : {})
+      : (bot.env_json || {});
   } catch {
     parsedEnv = {};
   }
@@ -1009,9 +1021,16 @@ function createApp(storage) {
   app.use(express.urlencoded({ extended: true, limit: '2mb' }));
 
   function getPublicBaseUrl(req) {
-    if (BASE_URL) return BASE_URL;
+    const host = req.get('host') || '';
+    const isReqPublic = Boolean(host && !/^(localhost|127\.0\.0\.1)(:|$)/i.test(host));
+    if (BASE_URL && !(/localhost|127\.0\.0\.1/i.test(BASE_URL) && isReqPublic)) {
+      return BASE_URL;
+    }
+    if (process.env.RENDER_EXTERNAL_URL && isReqPublic) {
+      return process.env.RENDER_EXTERNAL_URL.replace(/\/+$/, '');
+    }
     const proto = req.get('x-forwarded-proto') || req.protocol || 'https';
-    return `${proto}://${req.get('host')}`;
+    return `${proto}://${host}`;
   }
 
   function requireAdminKey(req, res, next) {
@@ -1187,7 +1206,9 @@ function createApp(storage) {
 
       let parsedEnv = {};
       try {
-        parsedEnv = bot.env_json ? JSON.parse(bot.env_json) : {};
+        parsedEnv = typeof bot.env_json === 'string'
+          ? (bot.env_json ? JSON.parse(bot.env_json) : {})
+          : (bot.env_json || {});
       } catch {
         parsedEnv = {};
       }
@@ -1650,7 +1671,7 @@ async function loadOverview() {
   document.getElementById('b-name').value = bot.name;
   document.getElementById('b-token').value = bot.bot_token || '';
   document.getElementById('b-secret').value = bot.secret_token || '';
-  document.getElementById('b-env').value = bot.env_json || '{}';
+  document.getElementById('b-env').value = typeof bot.env_json === 'string' ? (bot.env_json || '{}') : JSON.stringify(bot.env_json || {}, null, 2);
   document.getElementById('b-enabled').checked = Boolean(bot.enabled);
 
   if (!selectedScriptId || !data.scripts.some(s => s.id === selectedScriptId)) {
