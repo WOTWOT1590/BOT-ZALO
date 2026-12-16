@@ -1,10 +1,11 @@
 {
-  "name": "zalo-bot-vm-runner",
-  "version": "2.0.0",
-  "description": "Multi-Bot & Multi-Script Event-Driven Runner for Zalo Bot Platform",
+  "name": "zalo-bot-runner",
+  "version": "3.0.0",
+  "private": true,
+  "description": "Multi-bot Zalo Bot Platform runner",
   "main": "server.js",
   "engines": {
-    "node": ">=20.0.0"
+    "node": ">=20"
   },
   "scripts": {
     "start": "node server.js"
