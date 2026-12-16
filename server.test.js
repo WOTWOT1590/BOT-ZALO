@@ -171,4 +171,91 @@ test('Multi-Bot & Multi-Script Runner full lifecycle', async (t) => {
   // 8. safeEqual check
   assert.equal(safeEqual('abc', 'abc'), true);
   assert.equal(safeEqual('abc', 'abd'), false);
+
+  // 9. External Bank Ingestion API (POST /api/money-received)
+  // 404 on unknown bot
+  const bank404 = await fetch(`${baseUrl}/api/money-received/unknown-bot`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'x-webhook-secret': 'zalo-secret-2026' },
+    body: JSON.stringify({ txId: 'tx-1', parsed: { amount: 50000 } }),
+  });
+  assert.equal(bank404.status, 404);
+
+  // 401 on wrong secret
+  const bank401 = await fetch(`${baseUrl}/api/money-received`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'x-webhook-secret': 'wrong-secret' },
+    body: JSON.stringify({ txId: 'tx-1', parsed: { amount: 50000 } }),
+  });
+  assert.equal(bank401.status, 401);
+
+  // 400 on invalid amount <= 0
+  const bank400 = await fetch(`${baseUrl}/api/money-received`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'x-webhook-secret': 'zalo-secret-2026' },
+    body: JSON.stringify({ txId: 'tx-1', parsed: { amount: 0 } }),
+  });
+  assert.equal(bank400.status, 400);
+
+  // 502 when bot_token is empty / Zalo delivery fails
+  const bank502 = await fetch(`${baseUrl}/api/money-received`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'x-webhook-secret': 'zalo-secret-2026' },
+    body: JSON.stringify({ txId: 'tx-502', parsed: { amount: 50000 } }),
+  });
+  assert.equal(bank502.status, 502);
+
+  // 200 OK + 2-tier deduplication + VM MONEY_RECEIVED execution (mock Zalo API fetch)
+  await storage.upsertBot({ id: 'default', bot_token: 'mock-token-123' });
+  const origFetch = globalThis.fetch;
+  let zaloCallCount = 0;
+  globalThis.fetch = async (url, opts) => {
+    if (String(url).startsWith('https://bot-api.zaloplatforms.com/')) {
+      zaloCallCount += 1;
+      return new Response(JSON.stringify({ ok: true, result: { message_id: 'z-1' } }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    return origFetch(url, opts);
+  };
+  try {
+    const payload = {
+      txId: 'sha256_tx_unique_001',
+      packageName: 'com.vc.mb',
+      title: 'Agribank',
+      content: 'TK 3100xxxx123 +50,000VND. ND: NAP1024',
+      timestamp: '1765851000000',
+      parsed: { amount: 50000, orderCode: 'NAP1024' },
+    };
+
+    const bank200 = await origFetch(`${baseUrl}/api/money-received`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-webhook-secret': 'zalo-secret-2026' },
+      body: JSON.stringify(payload),
+    });
+    assert.equal(bank200.status, 200);
+    const bankData1 = await bank200.json();
+    assert.deepEqual(bankData1, {
+      ok: true,
+      txId: 'sha256_tx_unique_001',
+      duplicate: false,
+      zaloSent: true,
+      scriptExecuted: true,
+    });
+    assert.equal(zaloCallCount, 2);
+
+    // Second call with same txId -> duplicate: true, Zalo NOT called again
+    const bankDup = await origFetch(`${baseUrl}/api/money-received`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-webhook-secret': 'zalo-secret-2026' },
+      body: JSON.stringify(payload),
+    });
+    assert.equal(bankDup.status, 200);
+    const bankData2 = await bankDup.json();
+    assert.deepEqual(bankData2, { ok: true, txId: 'sha256_tx_unique_001', duplicate: true });
+    assert.equal(zaloCallCount, 2);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
 });
