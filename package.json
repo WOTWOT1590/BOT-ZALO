@@ -1,17 +1,16 @@
 {
   "name": "zalo-bot-runner",
-  "version": "3.0.0",
+  "version": "2.2.0",
+  "description": "Zalo Bot VM Runner — multi-bot, multi-script, event-driven sandbox runner (Express + PostgreSQL/JSON)",
   "private": true,
-  "description": "Multi-bot Zalo Bot Platform runner",
   "main": "server.js",
-  "engines": {
-    "node": ">=20"
-  },
-  "scripts": {
-    "start": "node server.js"
-  },
+  "scripts": { "start": "node server.js" },
+  "engines": { "node": ">=20" },
   "dependencies": {
-    "express": "^4.21.2",
-    "pg": "^8.13.1"
+    "express": "^4.19.2",
+    "pg": "^8.11.5"
+  },
+  "optionalDependencies": {
+    "ffmpeg-static": "^5.2.0"
   }
 }
