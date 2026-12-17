@@ -258,4 +258,25 @@ test('Multi-Bot & Multi-Script Runner full lifecycle', async (t) => {
   } finally {
     globalThis.fetch = origFetch;
   }
+
+  // 10. Dashboard HTML & Simulator MONEY_RECEIVED mode
+  const dashRes = await fetch(`${baseUrl}/`);
+  assert.equal(dashRes.status, 200);
+  const dashHtml = await dashRes.text();
+  assert.match(dashHtml, /Test Bank Hook/);
+  assert.match(dashHtml, /Chèn nhanh mẫu SDK/);
+
+  const simMoneyRes = await fetch(`${baseUrl}/api/bots/default/test`, {
+    method: 'POST',
+    headers: adminHeaders,
+    body: JSON.stringify({
+      eventName: 'MONEY_RECEIVED',
+      dryRun: true,
+      money: { txId: 'sim-1', amount: 100000, orderCode: 'NAP999' },
+      codeOverride: `if (event.eventName === 'MONEY_RECEIVED') return reply('OK ' + event.money.orderCode + ' ' + event.money.amount);`,
+    }),
+  });
+  const simMoneyData = await simMoneyRes.json();
+  assert.equal(simMoneyData.ok, true);
+  assert.equal(simMoneyData.actions[0].payload.text, 'OK NAP999 100000');
 });
