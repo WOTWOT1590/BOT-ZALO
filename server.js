@@ -4,6 +4,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
 const crypto = require('node:crypto');
+const net = require('node:net');
 const express = require('express');
 const { Pool } = require('pg');
 let sharp = null;
@@ -16,18 +17,27 @@ try {
 // ============================================================================
 // 1. CẤU HÌNH MÔI TRƯỜNG & HẰNG SỐ
 // ============================================================================
-const PORT = parseInt(process.env.PORT || '3000', 10);
+function parsePositiveInt(val, fallback) {
+  const n = parseInt(val, 10);
+  return Number.isFinite(n) && n > 0 ? n : fallback;
+}
+
+const PORT = parsePositiveInt(process.env.PORT, 3000);
 const ADMIN_PASS = process.env.ADMIN_PASS || process.env.ADMIN_KEY || 'NMT-BOT-ZALO-11';
 const OWNER_ADMIN_UID = process.env.OWNER_ADMIN_UID || 'fddd835f9800715e2811';
 const DATABASE_URL = process.env.DATABASE_URL || '';
 const BASE_URL = (process.env.BASE_URL || '').replace(/\/+$/, '');
-const VM_TIMEOUT_MS = parseInt(process.env.VM_TIMEOUT_MS || '5000', 10);
+const VM_TIMEOUT_MS = parsePositiveInt(process.env.VM_TIMEOUT_MS, 5000);
 const DATA_DIR = process.env.DATA_DIR || path.join(process.cwd(), 'data');
 const DATA_FILE = process.env.DATA_FILE || path.join(DATA_DIR, 'bot_manager.json');
 const MAX_LOGS_PER_BOT = 200;
+const MAX_CONSOLE_LOGS = 100;
+const MAX_UPLOAD_BYTES = 20 * 1024 * 1024;
 const DEDUP_MAX_SIZE = 500;
 const DEDUP_TTL_MS = 10 * 60 * 1000;
 const TX_CACHE_MAX_SIZE = 1000;
+const RESERVED_IDS = new Set(['__bank__']);
+const BG_VIDEO_URL = 'https://cdn.pixabay.com/video/2021/10/10/91562-629172467_large.mp4';
 
 function sha256(str) {
   return crypto.createHash('sha256').update(String(str || ''), 'utf8').digest();
@@ -35,6 +45,66 @@ function sha256(str) {
 
 function safeEqual(a, b) {
   return crypto.timingSafeEqual(sha256(a), sha256(b));
+}
+
+function normalizeEnvJson(val, fallback = '{}') {
+  if (val === undefined || val === null) return fallback;
+  if (typeof val === 'object') return JSON.stringify(val, null, 2);
+  const s = String(val).trim();
+  if (!s) return '{}';
+  if (s === '[object Object]') throw new Error('env_json không hợp lệ ([object Object])');
+  const parsed = JSON.parse(s);
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error('env_json phải là một JSON object');
+  }
+  return JSON.stringify(parsed, null, 2);
+}
+
+function isBlockedHost(hostname) {
+  const host = String(hostname || '').toLowerCase().replace(/^\[|\]$/g, '');
+  if (!host) return true;
+  if (
+    host === 'localhost' ||
+    host.endsWith('.localhost') ||
+    host === 'metadata.google.internal' ||
+    host === 'metadata.goog'
+  ) {
+    return true;
+  }
+  const ipVer = net.isIP(host);
+  if (ipVer === 4) {
+    const [a, b] = host.split('.').map(Number);
+    if (
+      a === 0 ||
+      a === 10 ||
+      a === 127 ||
+      (a === 169 && b === 254) ||
+      (a === 172 && b >= 16 && b <= 31) ||
+      (a === 192 && b === 168) ||
+      (a === 100 && b >= 64 && b <= 127)
+    ) {
+      return true;
+    }
+  } else if (ipVer === 6) {
+    if (host === '::1' || host === '::' || host.startsWith('fc') || host.startsWith('fd') || host.startsWith('fe80:')) {
+      return true;
+    }
+    // IPv4-mapped IPv6 dạng ::ffff:127.0.0.1
+    if (host.startsWith('::ffff:')) {
+      return isBlockedHost(host.slice(7));
+    }
+  }
+  return false;
+}
+
+function checkScriptSyntax(code) {
+  const wrapped = `(async function () {\n"use strict";\n${code || ''}\n})()`;
+  try {
+    new vm.Script(wrapped, { filename: 'syntax-check.js' });
+    return null;
+  } catch (err) {
+    return err.message || String(err);
+  }
 }
 
 // ============================================================================
@@ -151,7 +221,7 @@ return reply('Dùng /taokey <tên_tool> hoặc /checkkey <mã_key>.');`,
 ];
 
 // ============================================================================
-// 3. LỚP LƯU TRỮ KÉP (POSTGRESQL / JSON LOCAL + WRITE QUEUE)
+// 3. LỚP LƯU TRỮ KÉP (POSTGRESQL / JSON LOCAL + ATOMIC WRITE QUEUE)
 // ============================================================================
 function createDefaultJsonData() {
   const now = new Date().toISOString();
@@ -181,10 +251,16 @@ function createJsonStorage() {
 
   function persist() {
     const snapshot = JSON.stringify(db, null, 2);
-    writeChain = writeChain.then(() =>
-      fs.promises.writeFile(DATA_FILE, snapshot, 'utf8')
-    );
-    return writeChain;
+    const tmpFile = `${DATA_FILE}.${process.pid}.tmp`;
+    const task = writeChain.then(async () => {
+      await fs.promises.writeFile(tmpFile, snapshot, 'utf8');
+      await fs.promises.rename(tmpFile, DATA_FILE);
+    });
+    // Ngắt lỗi trên chain nội bộ để 1 lần ghi fail không khóa vĩnh viễn các lần ghi sau
+    writeChain = task.catch((err) => {
+      console.error('[JSON Storage Persist Error]', err.message);
+    });
+    return task;
   }
 
   return {
@@ -192,19 +268,31 @@ function createJsonStorage() {
     async init() {
       await fs.promises.mkdir(path.dirname(DATA_FILE), { recursive: true });
       if (fs.existsSync(DATA_FILE)) {
-        db = JSON.parse(fs.readFileSync(DATA_FILE, 'utf8'));
-        db.bots = db.bots || [];
-        db.scripts = db.scripts || [];
-        db.kv_store = db.kv_store || [];
-        db.execution_logs = db.execution_logs || [];
-        db.next_log_id = db.next_log_id || 1;
+        const raw = fs.readFileSync(DATA_FILE, 'utf8');
+        try {
+          db = JSON.parse(raw);
+        } catch (err) {
+          throw new Error(`File ${DATA_FILE} bị lỗi JSON: ${err.message}`);
+        }
+        db.bots = Array.isArray(db.bots) ? db.bots : [];
+        db.scripts = Array.isArray(db.scripts) ? db.scripts : [];
+        db.kv_store = Array.isArray(db.kv_store) ? db.kv_store : [];
+        db.execution_logs = Array.isArray(db.execution_logs) ? db.execution_logs : [];
+        const maxLogId = db.execution_logs.reduce((m, l) => Math.max(m, Number(l.id) || 0), 0);
+        db.next_log_id = Math.max(Number(db.next_log_id) || 1, maxLogId + 1);
+        if (db.bots.length === 0) {
+          db = createDefaultJsonData();
+          await persist();
+        }
       } else {
         db = createDefaultJsonData();
         await persist();
       }
     },
     async listBots() {
-      return db.bots.map((b) => ({ ...b }));
+      return [...db.bots]
+        .sort((a, b) => (a.id === 'default' ? -1 : b.id === 'default' ? 1 : String(b.updated_at || '').localeCompare(String(a.updated_at || ''))))
+        .map((b) => ({ ...b }));
     },
     async getBot(botId) {
       const b = db.bots.find((x) => x.id === botId);
@@ -222,7 +310,7 @@ function createJsonStorage() {
           secret_token: input.secret_token !== undefined ? input.secret_token : cur.secret_token,
           active_script_id: input.active_script_id !== undefined ? input.active_script_id : cur.active_script_id,
           enabled: input.enabled !== undefined ? Boolean(input.enabled) : cur.enabled,
-          env_json: input.env_json !== undefined ? input.env_json : cur.env_json,
+          env_json: normalizeEnvJson(input.env_json, cur.env_json || '{}'),
           updated_at: now,
         };
         await persist();
@@ -235,7 +323,7 @@ function createJsonStorage() {
         secret_token: input.secret_token || 'zalo-secret-2026',
         active_script_id: input.active_script_id || '',
         enabled: input.enabled !== undefined ? Boolean(input.enabled) : true,
-        env_json: input.env_json || '{}',
+        env_json: normalizeEnvJson(input.env_json, '{}'),
         updated_at: now,
       };
       db.bots.push(created);
@@ -251,7 +339,10 @@ function createJsonStorage() {
       await persist();
     },
     async listScripts(botId) {
-      return db.scripts.filter((s) => s.bot_id === botId).map((s) => ({ ...s }));
+      return db.scripts
+        .filter((s) => s.bot_id === botId)
+        .sort((a, b) => String(b.updated_at || '').localeCompare(String(a.updated_at || '')))
+        .map((s) => ({ ...s }));
     },
     async getScript(scriptId) {
       const s = db.scripts.find((x) => x.id === scriptId);
@@ -264,7 +355,6 @@ function createJsonStorage() {
         const cur = db.scripts[idx];
         db.scripts[idx] = {
           ...cur,
-          bot_id: input.bot_id || cur.bot_id,
           title: input.title ?? cur.title,
           description: input.description ?? cur.description,
           code: input.code ?? cur.code,
@@ -328,7 +418,10 @@ function createJsonStorage() {
       await persist();
     },
     async kvList(botId, scriptId) {
-      return db.kv_store.filter((x) => x.bot_id === botId && x.script_id === scriptId).map((x) => ({ ...x }));
+      return db.kv_store
+        .filter((x) => x.bot_id === botId && x.script_id === scriptId)
+        .sort((a, b) => String(a.k).localeCompare(String(b.k)))
+        .map((x) => ({ ...x }));
     },
     async addLog(entry) {
       const row = {
@@ -361,14 +454,26 @@ function createJsonStorage() {
       if (!payload || !Array.isArray(payload.bots) || !Array.isArray(payload.scripts)) {
         throw new Error('Dữ liệu backup không hợp lệ');
       }
+      const logs = Array.isArray(payload.execution_logs) ? payload.execution_logs : [];
+      const maxLogId = logs.reduce((m, l) => Math.max(m, Number(l.id) || 0), 0);
       db = {
-        bots: payload.bots,
+        bots: payload.bots.map((b) => ({
+          ...b,
+          enabled: b.enabled !== false,
+          env_json: normalizeEnvJson(b.env_json, '{}'),
+        })),
         scripts: payload.scripts,
         kv_store: Array.isArray(payload.kv_store) ? payload.kv_store : [],
-        execution_logs: Array.isArray(payload.execution_logs) ? payload.execution_logs : [],
-        next_log_id: payload.next_log_id || 1,
+        execution_logs: logs,
+        next_log_id: Math.max(Number(payload.next_log_id) || 1, maxLogId + 1),
       };
       await persist();
+      return {
+        bots: db.bots.length,
+        scripts: db.scripts.length,
+        kv_store: db.kv_store.length,
+        execution_logs: db.execution_logs.length,
+      };
     },
   };
 }
@@ -431,7 +536,6 @@ function createPgStorage(connectionString) {
     mode: 'postgres',
     pool,
     async init() {
-      // Tự động xử lý nếu DB Render còn bảng bots kiểu cũ (id INTEGER) từ phiên bản trước
       const colCheck = await pool.query(
         `SELECT data_type FROM information_schema.columns
          WHERE table_schema = 'public' AND table_name = 'bots' AND column_name = 'id'`
@@ -464,7 +568,7 @@ function createPgStorage(connectionString) {
       }
     },
     async listBots() {
-      const { rows } = await pool.query('SELECT * FROM bots ORDER BY (id = \'default\') DESC, updated_at DESC');
+      const { rows } = await pool.query("SELECT * FROM bots ORDER BY (id = 'default') DESC, updated_at DESC");
       return rows;
     },
     async getBot(botId) {
@@ -473,16 +577,10 @@ function createPgStorage(connectionString) {
     },
     async upsertBot(input) {
       const existing = await this.getBot(input.id);
-      const normalizeEnv = (val, fallback = '{}') => {
-        if (val === undefined || val === null) return fallback;
-        if (typeof val === 'object') return JSON.stringify(val, null, 2);
-        const s = String(val).trim();
-        if (!s || s === '[object Object]') return fallback;
-        JSON.parse(s); // validate JSON
-        return s;
-      };
       if (existing) {
-        const existingEnv = typeof existing.env_json === 'object' ? JSON.stringify(existing.env_json, null, 2) : (existing.env_json || '{}');
+        const existingEnv = typeof existing.env_json === 'object'
+          ? JSON.stringify(existing.env_json, null, 2)
+          : (existing.env_json || '{}');
         const { rows } = await pool.query(
           `UPDATE bots
            SET name = $2, bot_token = $3, secret_token = $4, active_script_id = $5,
@@ -495,7 +593,7 @@ function createPgStorage(connectionString) {
             input.secret_token !== undefined ? input.secret_token : existing.secret_token,
             input.active_script_id !== undefined ? input.active_script_id : existing.active_script_id,
             input.enabled !== undefined ? Boolean(input.enabled) : existing.enabled,
-            normalizeEnv(input.env_json, existingEnv),
+            normalizeEnvJson(input.env_json, existingEnv),
           ]
         );
         return rows[0];
@@ -510,7 +608,7 @@ function createPgStorage(connectionString) {
           input.secret_token || 'zalo-secret-2026',
           input.active_script_id || '',
           input.enabled !== undefined ? Boolean(input.enabled) : true,
-          normalizeEnv(input.env_json, '{}'),
+          normalizeEnvJson(input.env_json, '{}'),
         ]
       );
       return rows[0];
@@ -552,7 +650,7 @@ function createPgStorage(connectionString) {
       await pool.query('DELETE FROM kv_store WHERE bot_id = $1 AND script_id = $2', [target.bot_id, scriptId]);
       await pool.query('DELETE FROM scripts WHERE id = $1', [scriptId]);
       await pool.query(
-        `UPDATE bots SET active_script_id = '', updated_at = NOW() WHERE id = $1 AND active_script_id = $2`,
+        'UPDATE bots SET active_script_id = \'\', updated_at = NOW() WHERE id = $1 AND active_script_id = $2',
         [target.bot_id, scriptId]
       );
     },
@@ -564,7 +662,7 @@ function createPgStorage(connectionString) {
         if (!rows[0]) throw new Error('Script không thuộc bot này');
       }
       const { rows } = await pool.query(
-        `UPDATE bots SET active_script_id = $2, updated_at = NOW() WHERE id = $1 RETURNING *`,
+        'UPDATE bots SET active_script_id = $2, updated_at = NOW() WHERE id = $1 RETURNING *',
         [botId, scriptId || '']
       );
       return rows[0];
@@ -607,7 +705,6 @@ function createPgStorage(connectionString) {
           String(entry.detail || '').slice(0, 2000),
         ]
       );
-      // Cắt tỉa giữ tối đa 200 log gần nhất mỗi bot
       await pool.query(
         `DELETE FROM execution_logs
          WHERE bot_id = $1 AND id NOT IN (
@@ -642,6 +739,8 @@ function createPgStorage(connectionString) {
       if (!payload || !Array.isArray(payload.bots) || !Array.isArray(payload.scripts)) {
         throw new Error('Dữ liệu backup không hợp lệ');
       }
+      const logs = Array.isArray(payload.execution_logs) ? payload.execution_logs.slice(0, MAX_LOGS_PER_BOT) : [];
+      const kvs = Array.isArray(payload.kv_store) ? payload.kv_store : [];
       const client = await pool.connect();
       try {
         await client.query('BEGIN');
@@ -653,7 +752,16 @@ function createPgStorage(connectionString) {
           await client.query(
             `INSERT INTO bots (id, name, bot_token, secret_token, active_script_id, enabled, env_json, updated_at)
              VALUES ($1, $2, $3, $4, $5, $6, $7, COALESCE($8::timestamptz, NOW()))`,
-            [b.id, b.name, b.bot_token || '', b.secret_token || '', b.active_script_id || '', b.enabled !== false, b.env_json || '{}', b.updated_at || null]
+            [
+              b.id,
+              b.name,
+              b.bot_token || '',
+              b.secret_token || '',
+              b.active_script_id || '',
+              b.enabled !== false,
+              normalizeEnvJson(b.env_json, '{}'),
+              b.updated_at || null,
+            ]
           );
         }
         for (const s of payload.scripts) {
@@ -663,14 +771,36 @@ function createPgStorage(connectionString) {
             [s.id, s.bot_id, s.title, s.description || '', s.code || '', s.version || 1, s.updated_at || null]
           );
         }
-        for (const kv of payload.kv_store || []) {
+        for (const kv of kvs) {
           await client.query(
             `INSERT INTO kv_store (bot_id, script_id, k, v, updated_at)
-             VALUES ($1, $2, $3, $4::jsonb, COALESCE($5::timestamptz, NOW()))`,
-            [kv.bot_id, kv.script_id, kv.k, JSON.stringify(kv.v ?? null), kv.updated_at || null]
+             VALUES ($1, $2, $3, $4::jsonb, COALESCE($5::timestamptz, NOW()))
+             ON CONFLICT (bot_id, script_id, k) DO UPDATE SET v = EXCLUDED.v, updated_at = EXCLUDED.updated_at`,
+            [kv.bot_id, kv.script_id, String(kv.k), JSON.stringify(kv.v ?? null), kv.updated_at || null]
+          );
+        }
+        for (const l of logs) {
+          await client.query(
+            `INSERT INTO execution_logs (bot_id, script_id, script_title, status, duration_ms, detail, created_at)
+             VALUES ($1, $2, $3, $4, $5, $6, COALESCE($7::timestamptz, NOW()))`,
+            [
+              l.bot_id,
+              l.script_id || '',
+              l.script_title || '',
+              l.status || 'info',
+              Math.max(0, Math.round(Number(l.duration_ms) || 0)),
+              String(l.detail || '').slice(0, 2000),
+              l.created_at || null,
+            ]
           );
         }
         await client.query('COMMIT');
+        return {
+          bots: payload.bots.length,
+          scripts: payload.scripts.length,
+          kv_store: kvs.length,
+          execution_logs: logs.length,
+        };
       } catch (err) {
         await client.query('ROLLBACK');
         throw err;
@@ -688,63 +818,89 @@ async function callZaloApi(token, method, body = {}) {
   if (!token) {
     return { ok: false, status: 401, data: { ok: false, description: 'Chưa cấu hình bot_token' } };
   }
-  const url = `https://bot-api.zaloplatforms.com/bot${encodeURIComponent(token)}/${method}`;
-  const resp = await fetch(url, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(body),
-    signal: AbortSignal.timeout(10000),
-  });
-  const data = await resp.json().catch(() => ({ ok: false, status: resp.status }));
-  return { ok: resp.ok && data.ok !== false, status: resp.status, data };
+  try {
+    const url = `https://bot-api.zaloplatforms.com/bot${encodeURIComponent(token)}/${method}`;
+    const resp = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(10000),
+    });
+    const data = await resp.json().catch(() => ({ ok: false, status: resp.status }));
+    return { ok: resp.ok && data.ok !== false, status: resp.status, data };
+  } catch (err) {
+    return { ok: false, status: 504, data: { ok: false, description: err.message || String(err) } };
+  }
 }
 
 async function callZaloMultipartFromUrl(token, method, fields, fileField, fileUrl, defaultFileName) {
   if (!token) {
     return { ok: false, status: 401, data: { ok: false, description: 'Chưa cấu hình bot_token' } };
   }
-  const dl = await fetch(fileUrl, {
-    redirect: 'follow',
-    headers: {
-      'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
-      Accept: 'image/png,image/jpeg,image/webp,image/svg+xml,image/*,*/*;q=0.8',
-    },
-    signal: AbortSignal.timeout(10000),
-  });
-  if (!dl.ok) {
-    return { ok: false, status: dl.status, data: { ok: false, description: `Tải URL thất bại (${dl.status})` } };
-  }
-  let contentType = (dl.headers.get('content-type') || 'application/octet-stream').toLowerCase();
-  let finalBuf = Buffer.from(await dl.arrayBuffer());
-  let fileName = defaultFileName;
+  try {
+    const parsedUrl = new URL(String(fileUrl));
+    if (parsedUrl.protocol !== 'https:' && parsedUrl.protocol !== 'http:') {
+      return { ok: false, status: 400, data: { ok: false, description: 'URL không hợp lệ' } };
+    }
+    if (isBlockedHost(parsedUrl.hostname)) {
+      return { ok: false, status: 403, data: { ok: false, description: 'Không cho phép tải URL nội bộ' } };
+    }
 
-  const headText = finalBuf.subarray(0, 200).toString('utf8').trimStart();
-  if (sharp && (contentType.includes('svg') || headText.startsWith('<svg') || headText.startsWith('<?xml'))) {
-    finalBuf = await sharp(finalBuf).png().toBuffer();
-    contentType = 'image/png';
-    fileName = 'qr.png';
-  } else if (contentType.includes('jpeg') || contentType.includes('jpg')) {
-    fileName = 'image.jpg';
-  } else if (contentType.includes('webp')) {
-    fileName = 'image.webp';
-  } else if (contentType.includes('png')) {
-    fileName = 'image.png';
-  }
+    const dl = await fetch(parsedUrl.toString(), {
+      redirect: 'follow',
+      headers: {
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
+        Accept: 'image/png,image/jpeg,image/webp,image/svg+xml,image/*,*/*;q=0.8',
+      },
+      signal: AbortSignal.timeout(12000),
+    });
+    if (!dl.ok) {
+      return { ok: false, status: dl.status, data: { ok: false, description: `Tải URL thất bại (${dl.status})` } };
+    }
+    const contentLen = parseInt(dl.headers.get('content-length') || '0', 10);
+    if (contentLen > MAX_UPLOAD_BYTES) {
+      return { ok: false, status: 413, data: { ok: false, description: 'File vượt quá giới hạn 20MB' } };
+    }
 
-  const form = new FormData();
-  for (const [k, v] of Object.entries(fields)) {
-    if (v !== undefined && v !== null && v !== '') form.append(k, String(v));
-  }
-  form.append(fileField, new Blob([finalBuf], { type: contentType }), fileName);
+    let contentType = (dl.headers.get('content-type') || 'application/octet-stream').split(';')[0].trim().toLowerCase();
+    let finalBuf = Buffer.from(await dl.arrayBuffer());
+    if (finalBuf.length > MAX_UPLOAD_BYTES) {
+      return { ok: false, status: 413, data: { ok: false, description: 'File vượt quá giới hạn 20MB' } };
+    }
 
-  const url = `https://bot-api.zaloplatforms.com/bot${encodeURIComponent(token)}/${method}`;
-  const resp = await fetch(url, {
-    method: 'POST',
-    body: form,
-    signal: AbortSignal.timeout(10000),
-  });
-  const data = await resp.json().catch(() => ({ ok: false, status: resp.status }));
-  return { ok: resp.ok && data.ok !== false, status: resp.status, data };
+    let fileName = defaultFileName || (fileField === 'photo' ? 'image.png' : 'file.bin');
+    if (fileField === 'photo') {
+      const headText = finalBuf.subarray(0, 200).toString('utf8').trimStart();
+      if (sharp && (contentType.includes('svg') || headText.startsWith('<svg') || headText.startsWith('<?xml'))) {
+        finalBuf = await sharp(finalBuf).png().toBuffer();
+        contentType = 'image/png';
+        fileName = 'qr.png';
+      } else if (contentType.includes('jpeg') || contentType.includes('jpg')) {
+        fileName = 'image.jpg';
+      } else if (contentType.includes('webp')) {
+        fileName = 'image.webp';
+      } else if (contentType.includes('png')) {
+        fileName = 'image.png';
+      }
+    }
+
+    const form = new FormData();
+    for (const [k, v] of Object.entries(fields)) {
+      if (v !== undefined && v !== null && v !== '') form.append(k, String(v));
+    }
+    form.append(fileField, new Blob([finalBuf], { type: contentType }), fileName);
+
+    const url = `https://bot-api.zaloplatforms.com/bot${encodeURIComponent(token)}/${method}`;
+    const resp = await fetch(url, {
+      method: 'POST',
+      body: form,
+      signal: AbortSignal.timeout(15000),
+    });
+    const data = await resp.json().catch(() => ({ ok: false, status: resp.status }));
+    return { ok: resp.ok && data.ok !== false, status: resp.status, data };
+  } catch (err) {
+    return { ok: false, status: 500, data: { ok: false, description: err.message || String(err) } };
+  }
 }
 
 function splitChunks(text, maxLen = 2000) {
@@ -756,24 +912,26 @@ function splitChunks(text, maxLen = 2000) {
 }
 
 // ============================================================================
-// 5. CHUẨN HÓA EVENT & LỌC TRÙNG MESSAGE_ID (IDEMPOTENCY CACHE)
+// 5. CHUẨN HÓA EVENT & LỌC TRÙNG MESSAGE_ID / TXID
 // ============================================================================
 const seenMessages = new Map();
 
 function isDuplicateMessage(botId, messageId) {
   if (!messageId) return false;
   const now = Date.now();
-  // Dọn các mục hết hạn trước
-  for (const [k, exp] of seenMessages.entries()) {
-    if (exp <= now) seenMessages.delete(k);
-  }
   const key = `${botId}:${messageId}`;
   const exp = seenMessages.get(key);
   if (exp && exp > now) return true;
 
   if (seenMessages.size >= DEDUP_MAX_SIZE) {
-    const oldestKey = seenMessages.keys().next().value;
-    if (oldestKey !== undefined) seenMessages.delete(oldestKey);
+    for (const [k, v] of seenMessages.entries()) {
+      if (v <= now) seenMessages.delete(k);
+    }
+    while (seenMessages.size >= DEDUP_MAX_SIZE) {
+      const oldestKey = seenMessages.keys().next().value;
+      if (oldestKey === undefined) break;
+      seenMessages.delete(oldestKey);
+    }
   }
   seenMessages.set(key, now + DEDUP_TTL_MS);
   return false;
@@ -796,8 +954,8 @@ function normalizeZaloEvent(body = {}) {
   };
 }
 
-// Cache tầng 1 trên RAM cho Bank Money Received Hook (tối đa 1000 txId)
 const processedTxCache = new Map();
+const inFlightTx = new Set();
 
 function rememberTxInRam(txKey) {
   if (processedTxCache.size >= TX_CACHE_MAX_SIZE) {
@@ -818,7 +976,11 @@ async function executeScriptInVm({ storage, bot, script, event, dryRun = false }
   let replied = false;
 
   const capture = (lvl) => (...args) => {
-    consoleLogs.push(`[${lvl}] ` + args.map((a) => (typeof a === 'string' ? a : JSON.stringify(a))).join(' '));
+    if (consoleLogs.length >= MAX_CONSOLE_LOGS) return;
+    consoleLogs.push(`[${lvl}] ` + args.map((a) => {
+      if (typeof a === 'string') return a;
+      try { return JSON.stringify(a); } catch { return String(a); }
+    }).join(' '));
   };
 
   async function execApi(method, payload) {
@@ -916,6 +1078,9 @@ async function executeScriptInVm({ storage, bot, script, event, dryRun = false }
     if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
       throw new Error('Only http/https allowed');
     }
+    if (isBlockedHost(parsed.hostname)) {
+      throw new Error('Blocked internal or metadata host');
+    }
     return fetch(parsed.toString(), {
       method: opts.method || 'GET',
       headers: opts.headers || {},
@@ -985,7 +1150,9 @@ async function executeScriptInVm({ storage, bot, script, event, dryRun = false }
   let timer;
   try {
     const compiled = new vm.Script(wrapped, { filename: `${script.id}.js` });
-    const execPromise = compiled.runInContext(context, { timeout: VM_TIMEOUT_MS });
+    const execPromise = Promise.resolve(compiled.runInContext(context, { timeout: VM_TIMEOUT_MS }));
+    // Ngăn UnhandledPromiseRejection nếu script reject sau khi Promise.race đã timeout
+    execPromise.catch(() => {});
     const timeoutPromise = new Promise((_, reject) => {
       timer = setTimeout(() => reject(new Error(`Timeout after ${VM_TIMEOUT_MS}ms`)), VM_TIMEOUT_MS);
     });
@@ -1017,8 +1184,17 @@ async function executeScriptInVm({ storage, bot, script, event, dryRun = false }
 function createApp(storage) {
   const app = express();
   app.set('trust proxy', 1);
+  app.disable('x-powered-by');
+  app.use((_req, res, next) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('X-Frame-Options', 'SAMEORIGIN');
+    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    next();
+  });
   app.use(express.json({ limit: '2mb' }));
   app.use(express.urlencoded({ extended: true, limit: '2mb' }));
+
+  app.get('/favicon.ico', (_req, res) => res.status(204).end());
 
   function getPublicBaseUrl(req) {
     const host = req.get('host') || '';
@@ -1034,6 +1210,7 @@ function createApp(storage) {
   }
 
   function requireAdminKey(req, res, next) {
+    res.setHeader('Cache-Control', 'no-store');
     const provided = req.get('x-admin-key') || '';
     if (!provided || !safeEqual(provided, ADMIN_PASS)) {
       return res.status(401).json({ ok: false, error: 'Unauthorized: invalid x-admin-key' });
@@ -1045,7 +1222,7 @@ function createApp(storage) {
     res.json({ ok: true, storage: storage.mode });
   });
 
-  // --- GIAI ĐOẠN 2 & 3: INGRESS WEBHOOK ---
+  // --- INGRESS WEBHOOK ---
   async function handleWebhook(req, res, botId) {
     const bot = await storage.getBot(botId);
     if (!bot) {
@@ -1064,7 +1241,6 @@ function createApp(storage) {
       }
     }
 
-    // Phản hồi HTTP 200 OK ngay lập tức để chống Zalo retry
     res.status(200).json({ ok: true });
 
     const event = normalizeZaloEvent(req.body);
@@ -1073,41 +1249,41 @@ function createApp(storage) {
 
     setImmediate(async () => {
       try {
-        if (!bot.enabled) {
+        const freshBot = (await storage.getBot(bot.id)) || bot;
+        if (!freshBot.enabled) {
           await storage.addLog({
-            bot_id: bot.id,
+            bot_id: freshBot.id,
             status: 'ignored',
             detail: `Bot đang tắt — bỏ qua tin từ ${event.senderId}`,
           });
           return;
         }
 
-        // Lệnh điều khiển hệ thống từ OWNER_ADMIN_UID
         if (event.senderId === OWNER_ADMIN_UID) {
           const trimmed = event.text.trim();
           if (trimmed === '/scripts') {
-            const scripts = await storage.listScripts(bot.id);
+            const scripts = await storage.listScripts(freshBot.id);
             const lines = scripts.map(
-              (s) => `• ${s.id} (${s.title})${s.id === bot.active_script_id ? ' [ĐANG BẬT]' : ''}`
+              (s) => `• ${s.id} (${s.title})${s.id === freshBot.active_script_id ? ' [ĐANG BẬT]' : ''}`
             );
-            await callZaloApi(bot.bot_token, 'sendMessage', {
+            await callZaloApi(freshBot.bot_token, 'sendMessage', {
               chat_id: event.chatId,
-              text: `📜 Kịch bản của bot "${bot.id}":\n${lines.join('\n') || '(trống)'}`,
+              text: `📜 Kịch bản của bot "${freshBot.id}":\n${lines.join('\n') || '(trống)'}`,
             });
-            await storage.addLog({ bot_id: bot.id, status: 'info', detail: 'OWNER_ADMIN /scripts' });
+            await storage.addLog({ bot_id: freshBot.id, status: 'info', detail: 'OWNER_ADMIN /scripts' });
             return;
           }
           if (trimmed.startsWith('/switch ')) {
             const targetId = trimmed.slice(8).trim();
             try {
-              await storage.activateScript(bot.id, targetId);
-              await callZaloApi(bot.bot_token, 'sendMessage', {
+              await storage.activateScript(freshBot.id, targetId);
+              await callZaloApi(freshBot.bot_token, 'sendMessage', {
                 chat_id: event.chatId,
-                text: `✅ Đã chuyển kịch bản active của "${bot.id}" sang: ${targetId}`,
+                text: `✅ Đã chuyển kịch bản active của "${freshBot.id}" sang: ${targetId}`,
               });
-              await storage.addLog({ bot_id: bot.id, script_id: targetId, status: 'info', detail: `OWNER_ADMIN /switch ${targetId}` });
+              await storage.addLog({ bot_id: freshBot.id, script_id: targetId, status: 'info', detail: `OWNER_ADMIN /switch ${targetId}` });
             } catch (e) {
-              await callZaloApi(bot.bot_token, 'sendMessage', {
+              await callZaloApi(freshBot.bot_token, 'sendMessage', {
                 chat_id: event.chatId,
                 text: `❌ Lỗi /switch: ${e.message}`,
               });
@@ -1116,29 +1292,29 @@ function createApp(storage) {
           }
         }
 
-        if (!bot.active_script_id) {
-          await storage.addLog({ bot_id: bot.id, status: 'info', detail: 'Bot chưa bật kịch bản nào.' });
+        if (!freshBot.active_script_id) {
+          await storage.addLog({ bot_id: freshBot.id, status: 'info', detail: 'Bot chưa bật kịch bản nào.' });
           return;
         }
 
-        const script = await storage.getScript(bot.active_script_id);
-        if (!script || script.bot_id !== bot.id) {
+        const script = await storage.getScript(freshBot.active_script_id);
+        if (!script || script.bot_id !== freshBot.id) {
           await storage.addLog({
-            bot_id: bot.id,
-            script_id: bot.active_script_id,
+            bot_id: freshBot.id,
+            script_id: freshBot.active_script_id,
             status: 'info',
             detail: 'Không tìm thấy kịch bản đang kích hoạt.',
           });
           return;
         }
 
-        const result = await executeScriptInVm({ storage, bot, script, event, dryRun: false });
+        const result = await executeScriptInVm({ storage, bot: freshBot, script, event, dryRun: false });
         const apiErrs = result.actions
           .filter((a) => a.res && !a.res.ok)
           .map((a) => `${a.method}: ${JSON.stringify(a.res.data)}`);
 
         await storage.addLog({
-          bot_id: bot.id,
+          bot_id: freshBot.id,
           script_id: script.id,
           script_title: script.title,
           status: !result.ok || apiErrs.length ? 'error' : 'success',
@@ -1155,12 +1331,14 @@ function createApp(storage) {
     });
   }
 
-  app.post('/webhook', (req, res) => handleWebhook(req, res, 'default'));
-  app.post('/webhook/:botId', (req, res) => handleWebhook(req, res, req.params.botId));
+  app.post('/webhook', (req, res, next) => handleWebhook(req, res, 'default').catch(next));
+  app.post('/webhook/:botId', (req, res, next) => handleWebhook(req, res, req.params.botId).catch(next));
 
-  // --- GIAI ĐOẠN 3.C: EXTERNAL BANK INGESTION API ---
+  // --- EXTERNAL BANK INGESTION API ---
   async function handleMoneyReceived(req, res, botId) {
     const startedAt = Date.now();
+    let txKey = '';
+    let lockAcquired = false;
     try {
       const bot = await storage.getBot(botId || 'default');
       if (!bot || !bot.enabled) {
@@ -1183,8 +1361,22 @@ function createApp(storage) {
       const body = req.body || {};
       const txId = typeof body.txId === 'string' ? body.txId.trim() : '';
       const amount = body.parsed?.amount;
-      if (!txId || txId.length > 128 || !Number.isInteger(amount) || amount <= 0) {
+      if (!txId || txId.length > 128 || !Number.isSafeInteger(amount) || amount <= 0) {
         return res.status(400).json({ ok: false, error: 'Invalid payload or amount <= 0' });
+      }
+
+      txKey = `${bot.id}:${txId}`;
+      if (processedTxCache.has(txKey) || inFlightTx.has(txKey)) {
+        return res.status(200).json({ ok: true, txId, duplicate: true });
+      }
+      // Khóa in-flight ngay lập tức để 2 request trùng đến cùng lúc không bắn Zalo 2 lần
+      inFlightTx.add(txKey);
+      lockAcquired = true;
+
+      const existingTx = await storage.kvGet(bot.id, '__bank__', `tx:${txId}`);
+      if (existingTx) {
+        rememberTxInRam(txKey);
+        return res.status(200).json({ ok: true, txId, duplicate: true });
       }
 
       const orderCode = String(body.parsed?.orderCode || '').trim();
@@ -1192,17 +1384,6 @@ function createApp(storage) {
       const title = String(body.title || '').trim();
       const content = String(body.content || '').trim();
       const timestamp = String(body.timestamp || Date.now());
-
-      // Chống trùng 2 tầng: Tầng 1 (RAM) -> Tầng 2 (DB/JSON kv_store)
-      const txKey = `${bot.id}:${txId}`;
-      if (processedTxCache.has(txKey)) {
-        return res.status(200).json({ ok: true, txId, duplicate: true });
-      }
-      const existingTx = await storage.kvGet(bot.id, '__bank__', `tx:${txId}`);
-      if (existingTx) {
-        rememberTxInRam(txKey);
-        return res.status(200).json({ ok: true, txId, duplicate: true });
-      }
 
       let parsedEnv = {};
       try {
@@ -1214,9 +1395,11 @@ function createApp(storage) {
       }
       const recipientUid = String(parsedEnv.ALERT_ADMIN_UID || OWNER_ADMIN_UID);
 
-      const timeStr = Number.isFinite(Number(timestamp))
-        ? new Date(Number(timestamp)).toLocaleString('vi-VN', { timeZone: 'Asia/Ho_Chi_Minh' })
-        : timestamp;
+      const numTs = Number(timestamp);
+      const timeDate = Number.isFinite(numTs) ? new Date(numTs) : new Date(timestamp);
+      const timeStr = Number.isNaN(timeDate.getTime())
+        ? timestamp
+        : timeDate.toLocaleString('vi-VN', { timeZone: 'Asia/Ho_Chi_Minh' });
 
       const alertText = [
         `💰 BIẾN ĐỘNG SỐ DƯ: +${amount.toLocaleString('vi-VN')} VNĐ`,
@@ -1245,7 +1428,6 @@ function createApp(storage) {
         return res.status(502).json({ ok: false, error: 'Failed to deliver message to Zalo Bot API' });
       }
 
-      // Đánh dấu đã xử lý vào cả DB/JSON lẫn RAM
       await storage.kvSet(bot.id, '__bank__', `tx:${txId}`, {
         txId,
         amount,
@@ -1256,8 +1438,9 @@ function createApp(storage) {
       });
       rememberTxInRam(txKey);
 
-      // Kích hoạt VM Sandbox nếu bot đang bật kịch bản
       let scriptExecuted = false;
+      let scriptOk = null;
+      let scriptError = null;
       if (bot.active_script_id) {
         const script = await storage.getScript(bot.active_script_id);
         if (script && script.bot_id === bot.id) {
@@ -1272,8 +1455,10 @@ function createApp(storage) {
             money: { txId, amount, orderCode, packageName, timestamp },
             raw: body,
           };
-          await executeScriptInVm({ storage, bot, script, event: vmEvent, dryRun: false });
+          const vmResult = await executeScriptInVm({ storage, bot, script, event: vmEvent, dryRun: false });
           scriptExecuted = true;
+          scriptOk = vmResult.ok;
+          scriptError = vmResult.error || null;
         }
       }
 
@@ -1281,9 +1466,10 @@ function createApp(storage) {
         bot_id: bot.id,
         script_id: bot.active_script_id || '',
         script_title: 'Bank Money Received Hook',
-        status: 'success',
+        status: scriptOk === false ? 'error' : 'success',
         duration_ms: Date.now() - startedAt,
-        detail: `txId=${txId} | +${amount} VNĐ | order=${orderCode || '-'} | scriptExecuted=${scriptExecuted}`,
+        detail: `txId=${txId} | +${amount} VNĐ | order=${orderCode || '-'} | scriptExecuted=${scriptExecuted}` +
+          (scriptError ? ` | scriptError=${scriptError}` : ''),
       });
 
       return res.status(200).json({
@@ -1292,9 +1478,13 @@ function createApp(storage) {
         duplicate: false,
         zaloSent: true,
         scriptExecuted,
+        scriptOk,
+        scriptError,
       });
     } catch (err) {
       return next(err);
+    } finally {
+      if (lockAcquired && txKey) inFlightTx.delete(txKey);
     }
   }
 
@@ -1305,7 +1495,9 @@ function createApp(storage) {
   app.get('/api/overview', requireAdminKey, async (req, res, next) => {
     try {
       const bots = await storage.listBots();
-      const botId = req.query.botId || bots[0]?.id || 'default';
+      const reqBotId = String(req.query.botId || '');
+      const selectedBot = bots.find((b) => b.id === reqBotId) || bots[0];
+      const botId = selectedBot ? selectedBot.id : 'default';
       const [scripts, logs] = await Promise.all([
         storage.listScripts(botId),
         storage.listLogs(botId, 100),
@@ -1325,6 +1517,24 @@ function createApp(storage) {
     }
   });
 
+  app.get('/api/logs', requireAdminKey, async (req, res, next) => {
+    try {
+      const botId = String(req.query.botId || 'default');
+      const limit = Math.min(MAX_LOGS_PER_BOT, parsePositiveInt(req.query.limit, 100));
+      const [bot, logs] = await Promise.all([
+        storage.getBot(botId),
+        storage.listLogs(botId, limit),
+      ]);
+      res.json({
+        ok: true,
+        botMeta: bot ? { id: bot.id, enabled: Boolean(bot.enabled), active_script_id: bot.active_script_id || '' } : null,
+        logs,
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+
   app.post('/api/bots', requireAdminKey, async (req, res, next) => {
     try {
       const { id, name, bot_token, secret_token, active_script_id, enabled, env_json } = req.body || {};
@@ -1332,7 +1542,15 @@ function createApp(storage) {
         .toLowerCase()
         .replace(/[^a-z0-9-_]+/g, '-')
         .replace(/^-+|-+$/g, '');
-      if (!cleanId) return res.status(400).json({ ok: false, error: 'Thiếu bot id hợp lệ' });
+      if (!cleanId || RESERVED_IDS.has(cleanId)) {
+        return res.status(400).json({ ok: false, error: 'Bot ID không hợp lệ hoặc trùng tên hệ thống' });
+      }
+      let cleanEnv;
+      try {
+        cleanEnv = env_json !== undefined ? normalizeEnvJson(env_json, '{}') : undefined;
+      } catch (e) {
+        return res.status(400).json({ ok: false, error: `Env JSON lỗi: ${e.message}` });
+      }
       const bot = await storage.upsertBot({
         id: cleanId,
         name: name || cleanId,
@@ -1340,7 +1558,7 @@ function createApp(storage) {
         secret_token,
         active_script_id,
         enabled,
-        env_json,
+        env_json: cleanEnv,
       });
       res.json({ ok: true, bot });
     } catch (err) {
@@ -1368,13 +1586,15 @@ function createApp(storage) {
         bot.id === 'default'
           ? `${getPublicBaseUrl(req)}/webhook`
           : `${getPublicBaseUrl(req)}/webhook/${bot.id}`;
-      const [me, wh] = await Promise.all([
+      const [meSet, whSet] = await Promise.allSettled([
         callZaloApi(bot.bot_token, 'getMe', {}),
         callZaloApi(bot.bot_token, 'setWebhook', {
           url: webhookUrl,
           secret_token: bot.secret_token || 'zalo-secret-2026',
         }),
       ]);
+      const me = meSet.status === 'fulfilled' ? meSet.value : { ok: false, status: 500, data: { error: meSet.reason?.message } };
+      const wh = whSet.status === 'fulfilled' ? whSet.value : { ok: false, status: 500, data: { error: whSet.reason?.message } };
       await storage.addLog({
         bot_id: bot.id,
         status: me.ok && wh.ok ? 'success' : 'error',
@@ -1393,9 +1613,23 @@ function createApp(storage) {
         .toLowerCase()
         .replace(/[^a-z0-9-_]+/g, '-')
         .replace(/^-+|-+$/g, '');
-      if (!cleanId) return res.status(400).json({ ok: false, error: 'Thiếu script id hợp lệ' });
+      if (!cleanId || RESERVED_IDS.has(cleanId)) {
+        return res.status(400).json({ ok: false, error: 'Script ID không hợp lệ hoặc trùng tên hệ thống' });
+      }
+      const targetBot = await storage.getBot(bot_id);
+      if (!targetBot) {
+        return res.status(404).json({ ok: false, error: `Bot "${bot_id}" không tồn tại` });
+      }
+      const existing = await storage.getScript(cleanId);
+      if (existing && existing.bot_id !== bot_id) {
+        return res.status(409).json({
+          ok: false,
+          error: `Script ID "${cleanId}" đã thuộc về bot "${existing.bot_id}"`,
+        });
+      }
+      const warning = checkScriptSyntax(code);
       const script = await storage.saveScript({ id: cleanId, bot_id, title, description, code });
-      res.json({ ok: true, script });
+      res.json({ ok: true, script, warning });
     } catch (err) {
       next(err);
     }
@@ -1410,9 +1644,10 @@ function createApp(storage) {
     }
   });
 
-  app.post('/api/bots/:botId/activate', requireAdminKey, async (req, res, next) => {
+  app.post('/api/bots/:botId/activate', requireAdminKey, async (req, res, _next) => {
     try {
-      const bot = await storage.activateScript(req.params.botId, req.body?.scriptId || '');
+      const scriptId = req.body?.scriptId ?? req.body?.script_id ?? '';
+      const bot = await storage.activateScript(req.params.botId, scriptId);
       res.json({ ok: true, bot });
     } catch (err) {
       res.status(400).json({ ok: false, error: err.message });
@@ -1431,14 +1666,19 @@ function createApp(storage) {
         eventName = 'message.text.received',
         money = null,
         dryRun = true,
-        codeOverride = null,
+        codeOverride,
         scriptId = bot.active_script_id || 'test-script',
       } = req.body || {};
 
       let script = await storage.getScript(scriptId);
       if (!script) {
-        script = { id: scriptId, bot_id: bot.id, title: 'Test Script', code: codeOverride || '' };
-      } else if (codeOverride !== null) {
+        script = {
+          id: scriptId,
+          bot_id: bot.id,
+          title: 'Test Script',
+          code: typeof codeOverride === 'string' ? codeOverride : '',
+        };
+      } else if (typeof codeOverride === 'string') {
         script = { ...script, code: codeOverride };
       }
 
@@ -1455,7 +1695,7 @@ function createApp(storage) {
               txId: 'sim-tx-' + Date.now(),
               amount: 50000,
               orderCode: 'NAP1024',
-              packageName: 'com.vc.mb',
+              packageName: 'com.mbmobile',
               timestamp: String(Date.now()),
             },
             raw: { eventName, money },
@@ -1486,9 +1726,22 @@ function createApp(storage) {
     }
   });
 
+  // Hỗ trợ ?key=... để xóa an toàn các key chứa '/', '%', '?', '#'
+  app.delete('/api/kv/:botId/:scriptId', requireAdminKey, async (req, res, next) => {
+    try {
+      const key = String(req.query.key ?? '');
+      if (!key) return res.status(400).json({ ok: false, error: 'Thiếu tham số key' });
+      await storage.kvDel(req.params.botId, req.params.scriptId, key);
+      res.json({ ok: true });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // Giữ endpoint cũ cho client ngoài (Express tự decode req.params.key 1 lần rồi)
   app.delete('/api/kv/:botId/:scriptId/:key', requireAdminKey, async (req, res, next) => {
     try {
-      await storage.kvDel(req.params.botId, req.params.scriptId, decodeURIComponent(req.params.key));
+      await storage.kvDel(req.params.botId, req.params.scriptId, req.params.key);
       res.json({ ok: true });
     } catch (err) {
       next(err);
@@ -1503,11 +1756,11 @@ function createApp(storage) {
     }
   });
 
-  app.post('/api/restore', requireAdminKey, async (req, res, next) => {
+  app.post('/api/restore', requireAdminKey, async (req, res) => {
     try {
       const payload = req.body?.data || req.body;
-      await storage.restoreBackup(payload);
-      res.json({ ok: true });
+      const summary = await storage.restoreBackup(payload);
+      res.json({ ok: true, summary });
     } catch (err) {
       res.status(400).json({ ok: false, error: err.message });
     }
@@ -1521,285 +1774,885 @@ function createApp(storage) {
 
   app.use((err, _req, res, _next) => {
     console.error('[Server Error]', err);
-    res.status(500).json({ ok: false, error: err.message });
+    res.status(500).json({ ok: false, error: err.message || 'Internal server error' });
   });
 
   return app;
 }
 
-const DASHBOARD_HTML = `<!DOCTYPE html>
+// Dùng String.raw để không dính lỗi double-escape (\n, \s, \/).
+// Quy ước: bên trong DASHBOARD_HTML tuyệt đối không dùng backtick hoặc dấu đô-la mở ngoặc nhọn.
+const DASHBOARD_HTML = String.raw`<!DOCTYPE html>
 <html lang="vi">
 <head>
 <meta charset="UTF-8" />
-<meta name="viewport" content="width=device-width,initial-scale=1" />
-<title>Zalo Multi-Bot & Script Control Panel</title>
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover" />
+<title>Zalo Multi-Bot — Glass 0.5% Control Panel</title>
+<link rel="preconnect" href="https://fonts.googleapis.com" />
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+<link href="https://fonts.googleapis.com/css2?family=Be+Vietnam+Pro:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
 <style>
-  :root{--bg:#090e1a;--card:#111827;--card2:#0b1220;--bd:#263248;--tx:#f1f5f9;--mu:#94a3b8;--pri:#3b82f6;--pri-h:#2563eb;--ok:#10b981;--warn:#f59e0b;--err:#ef4444;--r:10px}
-  *{box-sizing:border-box}
-  body{margin:0;background:var(--bg);color:var(--tx);font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;padding:16px;font-size:13px;line-height:1.45}
-  .wrap{max-width:1400px;margin:0 auto}
-  .bar{display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:12px;margin-bottom:14px;padding:14px 18px;background:var(--card);border:1px solid var(--bd);border-radius:var(--r)}
-  .grid{display:grid;grid-template-columns:360px 1fr;gap:16px;align-items:start}
-  @media(max-width:1024px){.grid{grid-template-columns:1fr}}
-  .card{background:var(--card);border:1px solid var(--bd);border-radius:var(--r);padding:15px;margin-bottom:14px}
-  h3{margin:0 0 10px;font-size:14.5px;display:flex;justify-content:space-between;align-items:center;gap:8px}
-  label.lbl{display:block;font-size:11.5px;color:var(--mu);margin:8px 0 3px;font-weight:600;text-transform:uppercase;letter-spacing:.03em}
-  input,select,textarea,button{padding:8px 10px;border-radius:7px;border:1px solid var(--bd);background:var(--card2);color:var(--tx);font-size:13px;font-family:inherit}
-  input,select,textarea{width:100%}
-  input:focus,select:focus,textarea:focus{outline:none;border-color:var(--pri)}
-  textarea.code{font-family:ui-monospace,SFMono-Regular,Consolas,monospace;min-height:420px;line-height:1.5;tab-size:2;font-size:12.5px;resize:vertical}
-  button{background:var(--pri);border:none;font-weight:600;cursor:pointer;width:auto;display:inline-flex;align-items:center;gap:5px;transition:filter .15s}
-  button:hover{filter:brightness(1.12)}
-  button.ok{background:var(--ok);color:#042f2e}
-  button.warn{background:var(--warn);color:#111}
-  button.err{background:var(--err);color:#fff}
-  button.sec{background:#1e293b;border:1px solid var(--bd);color:var(--tx)}
-  button.sm{padding:4px 9px;font-size:11.5px}
-  .row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
-  .item{padding:9px 11px;border:1px solid var(--bd);border-radius:8px;margin-bottom:8px;cursor:pointer;background:var(--card2);transition:border-color .15s}
-  .item:hover{border-color:#475569}
-  .item.active{border-color:var(--ok);background:rgba(16,185,129,.1)}
-  .badge{font-size:11px;padding:2px 8px;border-radius:999px;background:#1e293b;color:#cbd5e1;font-weight:600}
-  .badge.on{background:#065f46;color:#6ee7b7}
-  .badge.off{background:#7f1d1d;color:#fca5a5}
-  .badge.warn{background:#78350f;color:#fcd34d}
-  .mono{font-family:ui-monospace,Consolas,monospace;font-size:12px}
-  .endpoint-box{display:flex;align-items:center;gap:6px;background:var(--card2);border:1px solid var(--bd);padding:6px 9px;border-radius:7px;margin-top:4px}
-  .endpoint-box code{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:11.5px;color:#93c5fd}
-  .tabs{display:flex;gap:6px;border-bottom:1px solid var(--bd);padding-bottom:10px;margin-bottom:12px;flex-wrap:wrap}
-  .tab-btn{background:var(--card2);border:1px solid var(--bd);color:var(--mu);padding:6px 12px;border-radius:7px;font-size:12.5px}
-  .tab-btn.active{background:var(--pri);border-color:var(--pri);color:#fff}
-  .snippet-bar{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:8px}
-  .editor-meta{display:flex;justify-content:space-between;align-items:center;font-size:11.5px;color:var(--mu);margin-top:6px;flex-wrap:wrap;gap:8px}
-  table{width:100%;border-collapse:collapse;font-size:12px}
-  th,td{padding:7px 8px;border-bottom:1px solid #1e293b;text-align:left;vertical-align:top}
-  th{color:var(--mu);font-size:11px;text-transform:uppercase}
-  pre{background:#020617;border:1px solid #1e293b;padding:10px;border-radius:8px;overflow:auto;max-height:260px;font-size:12px;margin:8px 0 0;white-space:pre-wrap;word-break:break-word}
-  .hidden{display:none!important}
-  #toast{position:fixed;bottom:20px;right:20px;z-index:999;padding:10px 16px;border-radius:8px;font-weight:600;box-shadow:0 8px 24px rgba(0,0,0,.45);display:none}
+  :root {
+    --glass-fill: rgba(255, 255, 255, 0.005);
+    --glass-elev: rgba(255, 255, 255, 0.025);
+    --glass-hover: rgba(255, 255, 255, 0.07);
+    --glass-input: rgba(5, 9, 18, 0.28);
+    --glass-code: rgba(3, 6, 14, 0.42);
+    --glass-blur: 6px;
+    --scrim-alpha: 0.34;
+    --edge: rgba(255, 255, 255, 0.16);
+    --edge-hi: rgba(255, 255, 255, 0.32);
+    --edge-soft: rgba(255, 255, 255, 0.10);
+    --tx: #f8fafc;
+    --mu: rgba(226, 232, 240, 0.72);
+    --dim: rgba(148, 163, 184, 0.85);
+    --pri: #38bdf8;
+    --pri-bg: rgba(56, 189, 248, 0.18);
+    --ok: #34d399;
+    --ok-bg: rgba(52, 211, 153, 0.18);
+    --warn: #fbbf24;
+    --warn-bg: rgba(251, 191, 36, 0.18);
+    --err: #fb7185;
+    --err-bg: rgba(251, 113, 133, 0.20);
+    --r-xl: 24px;
+    --r-lg: 18px;
+    --r-md: 12px;
+    --r-sm: 9px;
+    --shadow-glass: 0 18px 46px rgba(0, 0, 0, 0.36), inset 0 1px 0 rgba(255, 255, 255, 0.24), inset 0 -1px 0 rgba(255, 255, 255, 0.05);
+  }
+
+  *, *::before, *::after { box-sizing: border-box; }
+  html, body { margin: 0; padding: 0; min-height: 100%; }
+
+  body {
+    font-family: "Be Vietnam Pro", system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    color: var(--tx);
+    background:
+      radial-gradient(circle at 18% 12%, rgba(56, 189, 248, 0.16), transparent 42%),
+      radial-gradient(circle at 84% 78%, rgba(99, 102, 241, 0.14), transparent 44%),
+      #050811;
+    font-size: 13px;
+    line-height: 1.5;
+    overflow-x: hidden;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  /* Video nền Pixabay + lớp phủ tùy chỉnh độ tối */
+  #bg-video {
+    position: fixed;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    z-index: -2;
+    pointer-events: none;
+    background: #050811;
+  }
+  #bg-scrim {
+    position: fixed;
+    inset: 0;
+    z-index: -1;
+    pointer-events: none;
+    background:
+      radial-gradient(ellipse at top, rgba(56, 189, 248, 0.06), transparent 55%),
+      rgba(4, 7, 14, var(--scrim-alpha));
+    transition: background 0.25s ease;
+  }
+
+  /* Scrollbar mảnh trong suốt */
+  ::-webkit-scrollbar { width: 7px; height: 7px; }
+  ::-webkit-scrollbar-track { background: transparent; }
+  ::-webkit-scrollbar-thumb { background: rgba(255, 255, 255, 0.18); border-radius: 99px; }
+  ::-webkit-scrollbar-thumb:hover { background: rgba(255, 255, 255, 0.30); }
+
+  /* Bề mặt kính mờ 0.5% */
+  .glass {
+    background:
+      linear-gradient(135deg, rgba(255, 255, 255, 0.045) 0%, var(--glass-fill) 42%, var(--glass-fill) 78%, rgba(255, 255, 255, 0.025) 100%),
+      var(--glass-fill);
+    backdrop-filter: blur(var(--glass-blur)) saturate(128%);
+    -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(128%);
+    border: 1px solid var(--edge);
+    border-top-color: var(--edge-hi);
+    border-left-color: rgba(255, 255, 255, 0.24);
+    border-radius: var(--r-xl);
+    box-shadow: var(--shadow-glass);
+  }
+
+  .wrap {
+    max-width: 1480px;
+    margin: 0 auto;
+    padding: 16px;
+    position: relative;
+    z-index: 1;
+  }
+
+  .mono { font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Consolas, monospace; }
+  .hidden { display: none !important; }
+  .txt-shadow { text-shadow: 0 1px 8px rgba(0, 0, 0, 0.65); }
+
+  /* Top Command Bar */
+  .topbar {
+    position: sticky;
+    top: 12px;
+    z-index: 40;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 12px;
+    padding: 12px 18px;
+    margin-bottom: 14px;
+  }
+  .brand { display: flex; align-items: center; gap: 12px; min-width: 0; }
+  .logo-mark {
+    width: 38px;
+    height: 38px;
+    border-radius: 13px;
+    display: grid;
+    place-items: center;
+    background: linear-gradient(135deg, rgba(56, 189, 248, 0.26), rgba(52, 211, 153, 0.14));
+    border: 1px solid rgba(255, 255, 255, 0.28);
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.4), 0 8px 20px rgba(0, 0, 0, 0.28);
+    flex-shrink: 0;
+  }
+  .brand-title {
+    font-size: 15px;
+    font-weight: 700;
+    letter-spacing: -0.01em;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+    text-shadow: 0 1px 8px rgba(0, 0, 0, 0.65);
+  }
+  .status-dot {
+    width: 9px;
+    height: 9px;
+    border-radius: 50%;
+    background: var(--ok);
+    box-shadow: 0 0 10px var(--ok);
+    display: inline-block;
+    flex-shrink: 0;
+  }
+  .status-dot.off { background: var(--err); box-shadow: 0 0 10px var(--err); }
+  .sys-line { font-size: 11px; color: var(--mu); text-shadow: 0 1px 6px rgba(0, 0, 0, 0.7); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 460px; }
+
+  .toolbar { display: flex; align-items: center; flex-wrap: wrap; gap: 7px; position: relative; }
+
+  /* KPI Strip */
+  .kpi-grid {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 12px;
+    margin-bottom: 14px;
+  }
+  @media (max-width: 900px) { .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+  @media (max-width: 480px) { .kpi-grid { grid-template-columns: 1fr; } }
+  .kpi {
+    padding: 13px 16px;
+    border-radius: var(--r-lg);
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    min-width: 0;
+  }
+  .kpi-label { font-size: 10.5px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--mu); font-weight: 600; }
+  .kpi-val { font-size: 19px; font-weight: 700; letter-spacing: -0.02em; text-shadow: 0 2px 10px rgba(0, 0, 0, 0.65); }
+  .kpi-sub { font-size: 11.5px; color: var(--mu); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+  /* Main Workspace Grid */
+  .workspace {
+    display: grid;
+    grid-template-columns: 350px minmax(0, 1fr);
+    gap: 14px;
+    align-items: start;
+  }
+  @media (max-width: 1060px) { .workspace { grid-template-columns: minmax(0, 1fr); } }
+
+  .card {
+    padding: 17px;
+    margin-bottom: 14px;
+    min-width: 0;
+  }
+  .card-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin-bottom: 12px;
+    flex-wrap: wrap;
+  }
+  .card-head h2 {
+    margin: 0;
+    font-size: 13.5px;
+    font-weight: 700;
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    text-shadow: 0 1px 8px rgba(0, 0, 0, 0.6);
+  }
+
+  label.lbl {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 10.5px;
+    color: var(--mu);
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    margin: 10px 0 4px;
+    text-shadow: 0 1px 6px rgba(0, 0, 0, 0.65);
+  }
+
+  input, select, textarea {
+    width: 100%;
+    padding: 9px 11px;
+    border-radius: var(--r-md);
+    border: 1px solid rgba(255, 255, 255, 0.16);
+    background: var(--glass-input);
+    color: var(--tx);
+    font-size: 12.5px;
+    font-family: inherit;
+    outline: none;
+    transition: border-color 0.18s ease, box-shadow 0.18s ease, background 0.18s ease;
+  }
+  input[readonly] { opacity: 0.72; cursor: default; }
+  input::placeholder, textarea::placeholder { color: rgba(203, 213, 225, 0.45); }
+  select option { background: #0b1220; color: #f8fafc; }
+  input:focus, select:focus, textarea:focus {
+    border-color: rgba(56, 189, 248, 0.7);
+    box-shadow: 0 0 0 3px rgba(56, 189, 248, 0.18);
+    background: rgba(8, 14, 28, 0.42);
+  }
+
+  /* Buttons */
+  button {
+    font-family: inherit;
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--tx);
+    padding: 8px 12px;
+    border-radius: var(--r-md);
+    border: 1px solid rgba(255, 255, 255, 0.22);
+    background: rgba(255, 255, 255, 0.06);
+    backdrop-filter: blur(8px);
+    -webkit-backdrop-filter: blur(8px);
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    white-space: nowrap;
+    text-shadow: 0 1px 6px rgba(0, 0, 0, 0.55);
+    transition: transform 0.14s ease, background 0.18s ease, border-color 0.18s ease, box-shadow 0.18s ease;
+  }
+  button:hover:not(:disabled) {
+    background: rgba(255, 255, 255, 0.14);
+    border-color: rgba(255, 255, 255, 0.4);
+    transform: translateY(-1px);
+  }
+  button:active:not(:disabled) { transform: translateY(0); }
+  button:disabled { opacity: 0.45; cursor: not-allowed; }
+  button:focus-visible { outline: 2px solid var(--pri); outline-offset: 2px; }
+
+  button.pri { background: var(--pri-bg); border-color: rgba(56, 189, 248, 0.55); }
+  button.pri:hover:not(:disabled) { background: rgba(56, 189, 248, 0.3); }
+  button.ok { background: var(--ok-bg); border-color: rgba(52, 211, 153, 0.52); color: #a7f3d0; }
+  button.ok:hover:not(:disabled) { background: rgba(52, 211, 153, 0.3); }
+  button.warn { background: var(--warn-bg); border-color: rgba(251, 191, 36, 0.52); color: #fde68a; }
+  button.err { background: var(--err-bg); border-color: rgba(251, 113, 133, 0.52); color: #fecdd3; }
+  button.ghost { background: var(--glass-fill); border-color: var(--edge-soft); }
+  button.sm { padding: 5px 9px; font-size: 11px; border-radius: var(--r-sm); }
+  button.icon-btn { width: 34px; height: 34px; padding: 0; }
+  button svg, .logo-mark svg { width: 15px; height: 15px; stroke: currentColor; fill: none; stroke-width: 1.9; stroke-linecap: round; stroke-linejoin: round; flex-shrink: 0; }
+  .logo-mark svg { width: 19px; height: 19px; color: #7dd3fc; }
+
+  .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+  .row-nowrap { display: flex; gap: 6px; align-items: center; }
+  .flex-1 { flex: 1; min-width: 0; }
+
+  /* Glass Switch */
+  .switch-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-top: 12px; padding: 9px 11px; border-radius: var(--r-md); border: 1px solid var(--edge-soft); background: var(--glass-elev); cursor: pointer; }
+  .switch { position: relative; width: 40px; height: 22px; flex-shrink: 0; }
+  .switch input { opacity: 0; width: 0; height: 0; }
+  .slider {
+    position: absolute; inset: 0; border-radius: 99px;
+    background: rgba(255, 255, 255, 0.14);
+    border: 1px solid rgba(255, 255, 255, 0.25);
+    transition: background 0.2s, border-color 0.2s;
+  }
+  .slider::before {
+    content: ""; position: absolute; left: 2px; top: 2px; width: 16px; height: 16px;
+    border-radius: 50%; background: #fff; box-shadow: 0 2px 6px rgba(0, 0, 0, 0.35);
+    transition: transform 0.2s ease;
+  }
+  .switch input:checked + .slider { background: rgba(52, 211, 153, 0.45); border-color: var(--ok); }
+  .switch input:checked + .slider::before { transform: translateX(18px); }
+
+  /* Badges */
+  .badge {
+    display: inline-flex; align-items: center; gap: 5px;
+    font-size: 10.5px; font-weight: 600; padding: 3px 8px;
+    border-radius: 999px; border: 1px solid rgba(255, 255, 255, 0.2);
+    background: rgba(255, 255, 255, 0.06); color: #e2e8f0;
+    white-space: nowrap;
+  }
+  .badge.on { border-color: rgba(52, 211, 153, 0.5); background: rgba(52, 211, 153, 0.16); color: #6ee7b7; }
+  .badge.off { border-color: rgba(251, 113, 133, 0.5); background: rgba(251, 113, 133, 0.16); color: #fda4af; }
+  .badge.warn { border-color: rgba(251, 191, 36, 0.5); background: rgba(251, 191, 36, 0.16); color: #fde68a; }
+  .badge.info { border-color: rgba(56, 189, 248, 0.5); background: rgba(56, 189, 248, 0.15); color: #7dd3fc; }
+
+  /* Endpoint copy box */
+  .ep-box {
+    display: flex; align-items: center; gap: 6px;
+    padding: 6px 8px; border-radius: var(--r-md);
+    border: 1px solid var(--edge-soft);
+    background: var(--glass-code);
+  }
+  .ep-box code { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 11px; color: #93c5fd; }
+
+  /* Script List */
+  .script-list { display: grid; gap: 7px; max-height: 360px; overflow-y: auto; padding-right: 2px; }
+  .sc-item {
+    padding: 10px 12px;
+    border-radius: var(--r-md);
+    border: 1px solid var(--edge-soft);
+    background: var(--glass-fill);
+    cursor: pointer;
+    transition: background 0.18s, border-color 0.18s, transform 0.12s;
+  }
+  .sc-item:hover { background: var(--glass-hover); border-color: rgba(255, 255, 255, 0.25); }
+  .sc-item.selected { border-color: rgba(56, 189, 248, 0.65); background: rgba(56, 189, 248, 0.12); }
+  .sc-item.running { box-shadow: inset 3px 0 0 var(--ok); }
+  .sc-title { font-size: 12.5px; font-weight: 600; color: var(--tx); text-shadow: 0 1px 6px rgba(0, 0, 0, 0.6); }
+  .sc-meta { font-size: 10.5px; color: var(--mu); margin-top: 2px; }
+
+  /* Code Editor + Line Number Gutter */
+  .editor-card.zen {
+    position: fixed;
+    inset: 14px;
+    z-index: 80;
+    margin: 0;
+    display: flex;
+    flex-direction: column;
+    background: rgba(6, 10, 20, 0.82);
+    backdrop-filter: blur(22px) saturate(135%);
+    -webkit-backdrop-filter: blur(22px) saturate(135%);
+  }
+  .editor-card.zen .editor-shell { flex: 1; min-height: 0; }
+  .meta-grid { display: grid; grid-template-columns: 1fr 1.3fr 1.6fr; gap: 10px; margin-bottom: 10px; }
+  @media (max-width: 720px) { .meta-grid { grid-template-columns: 1fr; } }
+
+  .snippet-bar { display: flex; gap: 6px; flex-wrap: wrap; margin: 6px 0 10px; }
+  .editor-shell {
+    display: grid;
+    grid-template-columns: 44px minmax(0, 1fr);
+    border-radius: var(--r-md);
+    border: 1px solid rgba(255, 255, 255, 0.16);
+    background: var(--glass-code);
+    overflow: hidden;
+    min-height: 390px;
+    max-height: 620px;
+  }
+  .editor-shell:focus-within { border-color: rgba(56, 189, 248, 0.65); box-shadow: 0 0 0 3px rgba(56, 189, 248, 0.14); }
+  .gutter {
+    padding: 12px 6px 12px 0;
+    text-align: right;
+    color: rgba(148, 163, 184, 0.62);
+    background: rgba(0, 0, 0, 0.22);
+    border-right: 1px solid rgba(255, 255, 255, 0.08);
+    font-family: "JetBrains Mono", ui-monospace, monospace;
+    font-size: 12px;
+    line-height: 1.55;
+    user-select: none;
+    overflow: hidden;
+    white-space: pre;
+  }
+  textarea.code {
+    width: 100%;
+    height: 100%;
+    min-height: 390px;
+    padding: 12px 14px;
+    border: 0;
+    border-radius: 0;
+    background: transparent;
+    color: #e2e8f0;
+    font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Consolas, monospace;
+    font-size: 12.2px;
+    line-height: 1.55;
+    tab-size: 2;
+    resize: vertical;
+    white-space: pre;
+    overflow: auto;
+    box-shadow: none;
+  }
+  textarea.code:focus { background: transparent; box-shadow: none; border: 0; }
+  .editor-foot { display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; margin-top: 10px; }
+
+  /* Tabs */
+  .tabs { display: flex; gap: 6px; flex-wrap: wrap; padding-bottom: 12px; margin-bottom: 12px; border-bottom: 1px solid var(--edge-soft); }
+  .tab-btn { background: var(--glass-fill); border-color: var(--edge-soft); color: var(--mu); }
+  .tab-btn.active { background: var(--pri-bg); border-color: rgba(56, 189, 248, 0.6); color: #fff; }
+
+  /* Tables & Consoles */
+  .table-wrap { overflow: auto; max-height: 330px; border-radius: var(--r-md); border: 1px solid var(--edge-soft); background: var(--glass-code); }
+  table { width: 100%; border-collapse: collapse; font-size: 11.8px; }
+  th, td { padding: 8px 10px; border-bottom: 1px solid rgba(255, 255, 255, 0.06); text-align: left; vertical-align: top; }
+  th { position: sticky; top: 0; background: rgba(6, 10, 20, 0.78); backdrop-filter: blur(8px); color: var(--mu); font-size: 10.5px; text-transform: uppercase; letter-spacing: 0.04em; z-index: 1; }
+
+  pre.console {
+    margin: 10px 0 0;
+    padding: 12px;
+    border-radius: var(--r-md);
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    background: var(--glass-code);
+    color: #e2e8f0;
+    font-family: "JetBrains Mono", ui-monospace, monospace;
+    font-size: 11.5px;
+    line-height: 1.5;
+    max-height: 270px;
+    overflow: auto;
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
+
+  /* SDK Grid */
+  .sdk-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+  @media (max-width: 720px) { .sdk-grid { grid-template-columns: 1fr; } }
+  .sdk-card {
+    padding: 11px 13px;
+    border-radius: var(--r-md);
+    border: 1px solid var(--edge-soft);
+    background: var(--glass-code);
+  }
+  .sdk-card code { color: #7dd3fc; font-family: "JetBrains Mono", monospace; font-size: 11.5px; font-weight: 600; display: block; margin-bottom: 4px; }
+  .sdk-card span { font-size: 11.5px; color: var(--mu); }
+
+  /* KV Row */
+  .kv-row {
+    display: flex; align-items: flex-start; justify-content: space-between; gap: 10px;
+    padding: 9px 10px; border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+  }
+  .kv-val { color: #93c5fd; word-break: break-word; font-size: 11.2px; white-space: pre-wrap; margin-top: 3px; }
+
+  /* Settings Popover */
+  .pop {
+    position: absolute;
+    top: calc(100% + 10px);
+    right: 0;
+    width: 260px;
+    padding: 14px;
+    z-index: 60;
+    background: rgba(8, 12, 22, 0.72);
+    backdrop-filter: blur(20px);
+    -webkit-backdrop-filter: blur(20px);
+    border: 1px solid var(--edge-hi);
+    border-radius: var(--r-lg);
+    box-shadow: 0 20px 50px rgba(0, 0, 0, 0.55);
+  }
+  .pop input[type="range"] { padding: 0; border: 0; background: transparent; box-shadow: none; accent-color: var(--pri); }
+
+  /* Login Card */
+  .login-wrap { min-height: 100vh; display: grid; place-items: center; padding: 20px; }
+  .login-card { width: min(410px, 100%); padding: 30px; }
+
+  /* Modals */
+  .modal-backdrop {
+    position: fixed; inset: 0; z-index: 100;
+    background: rgba(3, 6, 14, 0.62);
+    backdrop-filter: blur(8px);
+    -webkit-backdrop-filter: blur(8px);
+    display: grid; place-items: center;
+    padding: 18px;
+  }
+  .modal-box {
+    width: min(500px, 100%);
+    padding: 22px;
+    background: rgba(9, 14, 26, 0.76);
+    backdrop-filter: blur(22px);
+    -webkit-backdrop-filter: blur(22px);
+    border: 1px solid var(--edge-hi);
+    border-radius: var(--r-xl);
+    box-shadow: 0 26px 70px rgba(0, 0, 0, 0.6);
+  }
+
+  /* Toast Stack */
+  #toast-stack {
+    position: fixed; right: 18px; bottom: 18px; z-index: 120;
+    display: grid; gap: 8px; max-width: min(360px, calc(100vw - 36px));
+    pointer-events: none;
+  }
+  .toast {
+    padding: 11px 15px;
+    border-radius: var(--r-md);
+    border: 1px solid var(--edge-hi);
+    background: rgba(8, 13, 24, 0.72);
+    backdrop-filter: blur(18px);
+    -webkit-backdrop-filter: blur(18px);
+    color: #fff;
+    font-size: 12px;
+    font-weight: 500;
+    box-shadow: 0 12px 30px rgba(0, 0, 0, 0.45);
+    animation: toastIn 0.2s ease;
+    pointer-events: auto;
+  }
+  .toast.ok { border-color: rgba(52, 211, 153, 0.6); }
+  .toast.err { border-color: rgba(251, 113, 133, 0.65); }
+  .toast.warn { border-color: rgba(251, 191, 36, 0.6); }
+  @keyframes toastIn { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: translateY(0); } }
+
+  @media (prefers-reduced-motion: reduce) {
+    * { transition: none !important; animation: none !important; }
+  }
+  @media (max-width: 640px) {
+    .wrap { padding: 10px; }
+    .topbar { top: 8px; padding: 10px 12px; border-radius: 18px; }
+    .glass { border-radius: 18px; }
+    .card { padding: 13px; }
+    .sys-line { max-width: 240px; }
+  }
 </style>
 </head>
 <body>
-<div id="toast"></div>
+<video id="bg-video" autoplay muted loop playsinline preload="metadata" src="${BG_VIDEO_URL}"></video>
+<div id="bg-scrim"></div>
+<div id="toast-stack" aria-live="polite"></div>
 
-<div id="login-box" class="wrap" style="max-width:400px;margin-top:90px">
-  <div class="card">
-    <h3>🔐 Đăng nhập Bảng Điều Khiển Bot</h3>
-    <p style="color:var(--mu);margin:0 0 12px">Multi-Bot &amp; Multi-Script Event-Driven Runner</p>
-    <label class="lbl">Access Key (ADMIN_PASS)</label>
-    <input id="admin-key-in" type="password" placeholder="Nhập khóa quản trị (VD: NMT-BOT-ZALO-11)" autofocus />
-    <div id="login-err" style="color:#f87171;font-size:12px;margin-top:6px"></div>
-    <button id="login-btn" style="width:100%;margin-top:12px;justify-content:center">Mở Bảng Điều Khiển</button>
+<!-- ĐĂNG NHẬP -->
+<div id="login-box" class="login-wrap">
+  <div class="glass login-card">
+    <div class="row" style="margin-bottom:16px">
+      <div class="logo-mark">
+        <svg viewBox="0 0 24 24"><path d="M13 2 3 14h9l-1 8 10-12h-9l1-8z"/></svg>
+      </div>
+      <div>
+        <div style="font-size:16px;font-weight:700" class="txt-shadow">Zalo Multi-Bot Panel</div>
+        <div style="font-size:11.5px;color:var(--mu)">Crystal Glass 0.5% Control Deck</div>
+      </div>
+    </div>
+    <label class="lbl" for="admin-key-in">Access Key (ADMIN_PASS)</label>
+    <div class="row-nowrap">
+      <input id="admin-key-in" type="password" placeholder="Nhập khóa quản trị..." autocomplete="current-password" />
+      <button id="login-toggle-btn" type="button" class="icon-btn ghost" aria-label="Hiện hoặc ẩn khóa">
+        <svg viewBox="0 0 24 24"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
+      </button>
+    </div>
+    <div id="login-err" style="color:var(--err);font-size:11.5px;margin-top:8px;min-height:16px"></div>
+    <button id="login-btn" class="pri" style="width:100%;margin-top:10px;padding:10px">Mở Bảng Điều Khiển</button>
   </div>
 </div>
 
+<!-- ỨNG DỤNG CHÍNH -->
 <div id="app" class="wrap hidden">
-  <div class="bar">
-    <div>
-      <div class="row">
-        <b style="font-size:18px">⚡ Multi-Bot &amp; Multi-Script Control Panel</b>
-        <span id="storage-badge" class="badge">STORAGE</span>
-        <span id="bot-status-badge" class="badge">STATUS</span>
+  <header class="glass topbar">
+    <div class="brand">
+      <div class="logo-mark">
+        <svg viewBox="0 0 24 24"><path d="M13 2 3 14h9l-1 8 10-12h-9l1-8z"/></svg>
       </div>
-      <div id="sys-info" class="mono" style="color:var(--mu);margin-top:4px"></div>
+      <div style="min-width:0">
+        <div class="brand-title">
+          <span id="status-dot" class="status-dot"></span>
+          <span>Zalo Bot Control</span>
+          <span id="storage-badge" class="badge info">DB</span>
+          <span id="bot-status-badge" class="badge on">ON</span>
+          <span id="secret-warn-badge" class="badge warn hidden">Chưa đặt Secret</span>
+        </div>
+        <div id="sys-info" class="sys-line mono"></div>
+      </div>
     </div>
-    <div class="row">
-      <select id="bot-select" style="width:220px"></select>
-      <button id="new-bot-btn" class="sec">+ Bot mới</button>
-      <button id="backup-btn" class="sec">⬇ Backup</button>
-      <button id="restore-btn" class="sec">⬆ Restore</button>
-      <button id="logout-btn" class="err">Thoát</button>
+
+    <div class="toolbar">
+      <select id="bot-select" aria-label="Chọn Bot" style="width:190px"></select>
+      <button id="new-bot-btn" type="button" class="ok sm">+ Bot</button>
+      <button id="video-toggle-btn" type="button" class="icon-btn ghost" title="Tạm dừng / Phát video nền" aria-label="Tạm dừng hoặc phát video nền">
+        <svg viewBox="0 0 24 24"><rect x="6" y="4" width="4" height="16"/><rect x="14" y="4" width="4" height="16"/></svg>
+      </button>
+      <button id="settings-btn" type="button" class="icon-btn ghost" title="Chỉnh độ mờ kính & độ tối nền" aria-label="Tùy chỉnh hiển thị">
+        <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h0a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51h0a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v0a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+      </button>
+      <button id="backup-btn" type="button" class="ghost sm">Backup</button>
+      <button id="restore-btn" type="button" class="ghost sm">Restore</button>
+      <button id="logout-btn" type="button" class="err sm">Thoát</button>
+
+      <div id="settings-pop" class="pop hidden">
+        <div style="font-size:12px;font-weight:700;margin-bottom:10px">Hiệu ứng kính 0.5%</div>
+        <label class="lbl" for="blur-range"><span>Độ nhòe kính (Blur)</span><span id="blur-val" class="mono">6px</span></label>
+        <input id="blur-range" type="range" min="0" max="22" step="1" value="6" />
+        <label class="lbl" for="dim-range"><span>Độ tối nền video</span><span id="dim-val" class="mono">34%</span></label>
+        <input id="dim-range" type="range" min="0" max="75" step="2" value="34" />
+      </div>
     </div>
-  </div>
+  </header>
 
-  <div class="grid">
-    <!-- CỘT TRÁI: CẤU HÌNH BOT & DANH SÁCH KỊCH BẢN -->
-    <div>
-      <div class="card">
-        <h3>
-          <span>🤖 Cấu hình Bot</span>
-          <button id="del-bot-btn" class="err sm">Xóa Bot</button>
-        </h3>
-        <label class="lbl">Bot ID</label>
-        <input id="b-id" />
-        <label class="lbl">Tên Bot</label>
-        <input id="b-name" />
+  <!-- KPI STRIP -->
+  <section class="kpi-grid">
+    <div class="glass kpi">
+      <div class="kpi-label">Bot đang chọn</div>
+      <div class="kpi-val" id="kpi-bot">—</div>
+      <div class="kpi-sub mono" id="kpi-bot-sub">active: none</div>
+    </div>
+    <div class="glass kpi">
+      <div class="kpi-label">Kịch bản</div>
+      <div class="kpi-val" id="kpi-scripts">0</div>
+      <div class="kpi-sub" id="kpi-scripts-sub">Đã lưu trong bot này</div>
+    </div>
+    <div class="glass kpi">
+      <div class="kpi-label">Execution Logs</div>
+      <div class="kpi-val" id="kpi-logs">0</div>
+      <div class="kpi-sub" id="kpi-logs-sub">0 OK / 0 Lỗi</div>
+    </div>
+    <div class="glass kpi">
+      <div class="kpi-label">Latency trung bình</div>
+      <div class="kpi-val" id="kpi-latency">0 ms</div>
+      <div class="kpi-sub" id="kpi-latency-sub">Tính trên logs gần nhất</div>
+    </div>
+  </section>
 
-        <label class="lbl">Bot Token (Zalo Bot Creator)</label>
-        <div class="row">
-          <input id="b-token" type="password" placeholder="123456:abc-xyz..." style="flex:1" />
-          <button id="toggle-token-btn" type="button" class="sec sm">👁</button>
+  <!-- WORKSPACE -->
+  <div class="workspace">
+    <!-- CỘT TRÁI -->
+    <aside>
+      <section class="glass card">
+        <div class="card-head">
+          <h2>
+            <svg viewBox="0 0 24 24" width="15" height="15" stroke="currentColor" fill="none" stroke-width="2"><rect x="3" y="11" width="18" height="10" rx="2"/><circle cx="12" cy="5" r="2"/><path d="M12 7v4"/><line x1="8" y1="16" x2="8.01" y2="16"/><line x1="16" y1="16" x2="16.01" y2="16"/></svg>
+            Cấu hình Bot
+          </h2>
+          <button id="del-bot-btn" type="button" class="err sm">Xóa Bot</button>
         </div>
 
-        <label class="lbl">Secret Token (X-Bot-Api-Secret-Token / x-webhook-secret)</label>
-        <div class="row">
-          <input id="b-secret" style="flex:1" />
-          <button id="gen-secret-btn" type="button" class="sec sm">🎲 Tạo</button>
+        <label class="lbl" for="b-id"><span>Bot ID</span><span style="font-weight:400;text-transform:none">Cố định</span></label>
+        <input id="b-id" class="mono" readonly />
+
+        <label class="lbl" for="b-name">Tên Bot</label>
+        <input id="b-name" placeholder="Tên hiển thị" />
+
+        <label class="lbl" for="b-token">Bot Token (Zalo Bot Creator)</label>
+        <div class="row-nowrap">
+          <input id="b-token" type="password" placeholder="123456:abc-xyz..." class="mono" />
+          <button id="toggle-token-btn" type="button" class="icon-btn ghost sm" aria-label="Hiện/ẩn Bot Token">
+            <svg viewBox="0 0 24 24"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
+          </button>
         </div>
 
-        <label class="lbl">Env JSON (BANK_BIN, ACCOUNT_NO, GEMINI_API_KEY, ALERT_ADMIN_UID...)</label>
-        <textarea id="b-env" class="mono" style="min-height:92px"></textarea>
+        <label class="lbl" for="b-secret">Secret Token (Webhook / Bank)</label>
+        <div class="row-nowrap">
+          <input id="b-secret" type="password" class="mono" placeholder="Chuỗi bí mật xác thực" />
+          <button id="toggle-secret-btn" type="button" class="icon-btn ghost sm" aria-label="Hiện/ẩn Secret">
+            <svg viewBox="0 0 24 24"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
+          </button>
+          <button id="gen-secret-btn" type="button" class="ghost sm">Tạo mới</button>
+        </div>
 
-        <label class="row" style="margin-top:10px;cursor:pointer">
-          <input id="b-enabled" type="checkbox" style="width:auto" />
-          <span><b>Kích hoạt Bot</b> (cho phép nhận Webhook &amp; Bank Hook)</span>
+        <label class="lbl" for="b-env">
+          <span>Env JSON</span>
+          <span class="row" style="gap:6px">
+            <span id="env-status" class="badge on" style="padding:1px 6px;font-size:9.5px">JSON OK</span>
+            <button id="fmt-env-btn" type="button" class="ghost sm" style="padding:2px 6px;font-size:10px">Format</button>
+          </span>
+        </label>
+        <textarea id="b-env" class="mono" rows="4" spellcheck="false" placeholder="{}"></textarea>
+
+        <label class="switch-row" for="b-enabled">
+          <div>
+            <div style="font-weight:600;font-size:12px">Kích hoạt Bot</div>
+            <div style="font-size:10.5px;color:var(--mu)">Nhận Webhook Zalo &amp; Bank Hook</div>
+          </div>
+          <span class="switch">
+            <input id="b-enabled" type="checkbox" />
+            <span class="slider"></span>
+          </span>
         </label>
 
         <div class="row" style="margin-top:12px">
-          <button id="save-bot-btn" style="flex:1;justify-content:center">💾 Lưu Bot</button>
-          <button id="sync-zalo-btn" class="ok" style="flex:1;justify-content:center">🔗 Đồng bộ Zalo</button>
+          <button id="save-bot-btn" type="button" class="pri flex-1">Lưu cấu hình</button>
+          <button id="sync-zalo-btn" type="button" class="ok flex-1">Đồng bộ Zalo</button>
         </div>
 
-        <label class="lbl" style="margin-top:12px">Webhook Endpoint</label>
-        <div class="endpoint-box">
-          <code id="wh-url-txt"></code>
-          <button id="copy-wh-btn" type="button" class="sec sm">Copy</button>
+        <label class="lbl">Webhook Endpoint</label>
+        <div class="ep-box">
+          <code id="wh-url-txt" class="mono"></code>
+          <button id="copy-wh-btn" type="button" class="ghost sm">Copy</button>
         </div>
+
         <label class="lbl">Bank Money Hook Endpoint</label>
-        <div class="endpoint-box">
-          <code id="bank-url-txt"></code>
-          <button id="copy-bank-btn" type="button" class="sec sm">Copy</button>
+        <div class="ep-box">
+          <code id="bank-url-txt" class="mono"></code>
+          <button id="copy-bank-btn" type="button" class="ghost sm">Copy</button>
         </div>
-        <pre id="sync-out" class="hidden"></pre>
-      </div>
 
-      <div class="card">
-        <h3>
-          <span>📜 Kịch bản của Bot (<span id="sc-count">0</span>)</span>
-          <button id="new-sc-btn" class="ok sm">+ Kịch bản</button>
-        </h3>
-        <div id="script-list"></div>
-      </div>
-    </div>
+        <pre id="sync-out" class="console hidden"></pre>
+      </section>
 
-    <!-- CỘT PHẢI: TRÌNH SỬA CODE & BẢNG KIỂM TRA ĐA TAB -->
-    <div>
-      <div class="card">
-        <h3>
-          <span>✍️ Trình sửa Code Kịch bản <span id="dirty-badge" class="badge warn hidden">Chưa lưu</span></span>
-          <span class="row">
-            <button id="activate-sc-btn" class="ok sm">▶ Kích hoạt kịch bản</button>
-            <button id="del-sc-btn" class="err sm">🗑 Xóa</button>
-          </span>
-        </h3>
-        <div class="row" style="margin-bottom:8px">
-          <div style="flex:1;min-width:140px">
-            <label class="lbl" style="margin-top:0">Script ID</label>
-            <input id="s-id" placeholder="script-id" />
-          </div>
-          <div style="flex:1.4;min-width:180px">
-            <label class="lbl" style="margin-top:0">Tên Kịch bản</label>
-            <input id="s-title" placeholder="Tên kịch bản" />
-          </div>
-          <div style="flex:2;min-width:200px">
-            <label class="lbl" style="margin-top:0">Mô tả</label>
-            <input id="s-desc" placeholder="Mô tả ngắn gọn" />
+      <section class="glass card">
+        <div class="card-head">
+          <h2>Kịch bản (<span id="sc-count">0</span>)</h2>
+          <button id="new-sc-btn" type="button" class="ok sm">+ Kịch bản</button>
+        </div>
+        <input id="sc-search" placeholder="Lọc kịch bản..." style="margin-bottom:9px" />
+        <div id="script-list" class="script-list"></div>
+      </section>
+    </aside>
+
+    <!-- CỘT PHẢI -->
+    <main style="min-width:0">
+      <section id="editor-card" class="glass card editor-card">
+        <div class="card-head">
+          <h2>
+            <span>Trình sửa Code</span>
+            <span id="dirty-badge" class="badge warn hidden">Chưa lưu</span>
+            <span id="syntax-badge" class="badge on">Cú pháp OK</span>
+          </h2>
+          <div class="row">
+            <button id="zen-btn" type="button" class="ghost sm">Phóng to</button>
+            <button id="activate-sc-btn" type="button" class="ok sm">Kích hoạt</button>
+            <button id="deactivate-sc-btn" type="button" class="warn sm hidden">Tắt script</button>
+            <button id="del-sc-btn" type="button" class="err sm">Xóa</button>
           </div>
         </div>
 
-        <label class="lbl">Chèn nhanh mẫu SDK</label>
+        <div class="meta-grid">
+          <div>
+            <label class="lbl" for="s-id" style="margin-top:0">Script ID</label>
+            <input id="s-id" class="mono" placeholder="vd: shop-vip" />
+          </div>
+          <div>
+            <label class="lbl" for="s-title" style="margin-top:0">Tên kịch bản</label>
+            <input id="s-title" placeholder="Tiêu đề ngắn" />
+          </div>
+          <div>
+            <label class="lbl" for="s-desc" style="margin-top:0">Mô tả</label>
+            <input id="s-desc" placeholder="Chức năng chính..." />
+          </div>
+        </div>
+
         <div class="snippet-bar">
-          <button type="button" class="sec sm" data-snip="reply">+ reply()</button>
-          <button type="button" class="sec sm" data-snip="vietqr">+ VietQR PNG</button>
-          <button type="button" class="sec sm" data-snip="file">+ sendFile()</button>
-          <button type="button" class="sec sm" data-snip="kv">+ kv.get/set</button>
-          <button type="button" class="sec sm" data-snip="money">+ MONEY_RECEIVED</button>
-          <button type="button" class="sec sm" data-snip="gemini">+ Gemini AI</button>
+          <button type="button" class="ghost sm" data-snip="reply">+ reply()</button>
+          <button type="button" class="ghost sm" data-snip="vietqr">+ VietQR PNG</button>
+          <button type="button" class="ghost sm" data-snip="file">+ sendFile()</button>
+          <button type="button" class="ghost sm" data-snip="kv">+ kv.get/set</button>
+          <button type="button" class="ghost sm" data-snip="money">+ MONEY_RECEIVED</button>
+          <button type="button" class="ghost sm" data-snip="gemini">+ Gemini AI</button>
         </div>
 
-        <textarea id="s-code" class="code" spellcheck="false"></textarea>
-
-        <div class="editor-meta">
-          <span id="code-stats" class="mono">0 dòng | 0 ký tự | Phím tắt: Tab (thụt lề), Ctrl+S (lưu)</span>
-          <button id="save-sc-btn">💾 Lưu Code Kịch Bản (Ctrl+S)</button>
+        <div class="editor-shell">
+          <div id="s-gutter" class="gutter" aria-hidden="true">1</div>
+          <textarea id="s-code" class="code" spellcheck="false" wrap="off" aria-label="Mã nguồn kịch bản"></textarea>
         </div>
-      </div>
 
-      <div class="card">
-        <div class="tabs">
-          <button type="button" class="tab-btn active" data-tab="tab-sim">🧪 Test Simulator (VM)</button>
-          <button type="button" class="tab-btn" data-tab="tab-bank">🏦 Test Bank Hook</button>
-          <button type="button" class="tab-btn" data-tab="tab-kv">🗄️ KV Store</button>
-          <button type="button" class="tab-btn" data-tab="tab-logs">📡 Execution Logs</button>
-          <button type="button" class="tab-btn" data-tab="tab-sdk">📚 SDK Docs</button>
+        <div class="editor-foot">
+          <span id="code-stats" class="mono" style="font-size:11px;color:var(--mu)">Ln 1, Col 1 • 1 dòng • 0 ký tự</span>
+          <button id="save-sc-btn" type="button" class="pri">Lưu Code (Ctrl+S)</button>
+        </div>
+      </section>
+
+      <section class="glass card">
+        <div class="tabs" role="tablist">
+          <button type="button" role="tab" class="tab-btn active" data-tab="tab-sim">Test Simulator (VM)</button>
+          <button type="button" role="tab" class="tab-btn" data-tab="tab-bank">Test Bank Hook</button>
+          <button type="button" role="tab" class="tab-btn" data-tab="tab-kv">KV Store</button>
+          <button type="button" role="tab" class="tab-btn" data-tab="tab-logs">Execution Logs</button>
+          <button type="button" role="tab" class="tab-btn" data-tab="tab-sdk">SDK Docs</button>
         </div>
 
         <!-- TAB 1: TEST SIMULATOR -->
         <div id="tab-sim" class="tab-pane">
           <div class="row" style="margin-bottom:8px">
-            <select id="t-event" style="width:185px">
+            <select id="t-event" style="width:205px">
               <option value="message.text.received">message.text.received</option>
               <option value="MONEY_RECEIVED">MONEY_RECEIVED (Bank)</option>
             </select>
-            <select id="t-chattype" style="width:110px">
+            <select id="t-chattype" style="width:115px">
               <option value="PRIVATE">PRIVATE</option>
               <option value="GROUP">GROUP</option>
             </select>
-            <input id="t-sender" value="test-user-01" placeholder="Sender ID" style="flex:1;min-width:130px" />
-            <input id="t-chat" value="test-chat-01" placeholder="Chat ID" style="flex:1;min-width:130px" />
+            <input id="t-sender" value="test-user-01" placeholder="Sender ID" class="flex-1 mono" />
+            <input id="t-chat" value="test-chat-01" placeholder="Chat ID" class="flex-1 mono" />
           </div>
           <div class="row">
-            <input id="t-text" value="/help" placeholder="Tin nhắn (/help, /qr 50000 NAP1024, /taokey...)" style="flex:2;min-width:220px" />
-            <input id="t-amount" type="number" value="50000" placeholder="Số tiền (nếu MONEY_RECEIVED)" class="hidden" style="width:130px" />
+            <input id="t-text" value="/help" placeholder="Tin nhắn thử nghiệm (/help, /qr 50000 NAP1024...)" style="flex:2;min-width:210px" />
+            <input id="t-amount" type="number" min="1" value="50000" placeholder="Số tiền" class="hidden" style="width:130px" />
             <input id="t-order" value="NAP1024" placeholder="Mã đơn" class="hidden" style="width:120px" />
-            <label class="row" style="font-size:12px;cursor:pointer"><input id="t-dry" type="checkbox" checked style="width:auto" /> Dry-Run (không gửi thật)</label>
-            <button id="test-btn" class="ok">▶ Chạy Test</button>
+            <label class="row" style="font-size:11.5px;cursor:pointer;gap:5px">
+              <input id="t-dry" type="checkbox" checked style="width:auto" />
+              Dry-Run
+            </label>
+            <button id="test-btn" type="button" class="ok">Chạy Test</button>
+            <button id="copy-test-btn" type="button" class="ghost sm">Copy JSON</button>
           </div>
-          <pre id="test-out">Nhấn "Chạy Test" để thực thi kịch bản trong VM Sandbox.</pre>
+          <div id="test-meta" class="mono" style="font-size:11px;color:var(--mu);margin-top:8px"></div>
+          <pre id="test-out" class="console">Nhấn "Chạy Test" để thực thi kịch bản trong VM Sandbox (dùng code đang mở trên editor).</pre>
         </div>
 
         <!-- TAB 2: TEST BANK HOOK -->
         <div id="tab-bank" class="tab-pane hidden">
+          <div class="row" style="margin-bottom:8px">
+            <input id="bk-txid" placeholder="txId (để trống = tự sinh)" class="mono" style="flex:1.4;min-width:190px" />
+            <input id="bk-amount" type="number" min="1" value="50000" placeholder="Số tiền (VNĐ)" style="width:130px" />
+            <input id="bk-order" value="NAP1024" placeholder="Mã đơn" class="mono" style="width:130px" />
+            <button id="bk-send-btn" type="button" class="warn">Bắn POST /api/money-received</button>
+          </div>
           <div class="row">
-            <input id="bk-txid" placeholder="txId (để trống = tự sinh ngẫu nhiên)" style="flex:1.5;min-width:200px" />
-            <input id="bk-amount" type="number" value="50000" placeholder="Số tiền (VNĐ)" style="width:130px" />
-            <input id="bk-order" value="NAP1024" placeholder="Mã đơn (orderCode)" style="width:140px" />
-            <button id="bk-send-btn" class="warn">⚡ Bắn POST /api/money-received</button>
+            <input id="bk-pkg" value="com.mbmobile" placeholder="packageName" class="mono" style="flex:1;min-width:140px" />
+            <input id="bk-title" value="MB Bank" placeholder="Nguồn ngân hàng" style="flex:1;min-width:130px" />
+            <input id="bk-secret" type="password" placeholder="Secret override (trống = dùng Secret đã lưu)" class="mono" style="flex:1.4;min-width:180px" />
           </div>
-          <div class="row" style="margin-top:8px">
-            <input id="bk-pkg" value="com.vc.mb" placeholder="packageName" style="flex:1" />
-            <input id="bk-title" value="Agribank" placeholder="Ngân hàng" style="flex:1" />
-            <input id="bk-content" value="TK 3100xxxx123 +50,000VND. ND: NAP1024" placeholder="Nội dung gốc" style="flex:2" />
+          <div style="margin-top:8px">
+            <input id="bk-content" value="TK 0123xxx +50,000VND. ND: NAP1024" placeholder="Nội dung thông báo gốc" />
           </div>
-          <pre id="bk-out">Kiểm tra luồng chống trùng 2 tầng, gửi thông báo Zalo Admin và chạy kịch bản MONEY_RECEIVED.</pre>
+          <pre id="bk-out" class="console">Gửi request thật tới /api/money-received để kiểm tra khóa chống trùng 2 tầng, thông báo Zalo và script MONEY_RECEIVED.</pre>
         </div>
 
         <!-- TAB 3: KV STORE -->
         <div id="tab-kv" class="tab-pane hidden">
-          <div class="row" style="margin-bottom:8px;justify-content:space-between">
+          <div class="row" style="justify-content:space-between;margin-bottom:10px">
             <div class="row">
-              <select id="kv-scope" style="width:240px">
+              <select id="kv-scope" style="width:230px">
                 <option value="script">Scope: Kịch bản đang chọn</option>
-                <option value="__bank__">Scope: __bank__ (Giao dịch Bank)</option>
+                <option value="__bank__">Scope: __bank__ (Giao dịch)</option>
               </select>
-              <button id="refresh-kv-btn" class="sec sm">↻ Tải lại KV</button>
+              <input id="kv-search" placeholder="Lọc key..." style="width:170px" />
+              <button id="refresh-kv-btn" type="button" class="ghost sm">Tải lại</button>
             </div>
-            <span id="kv-count" class="badge">0 keys</span>
+            <span id="kv-count" class="badge info">0 keys</span>
           </div>
-          <div id="kv-list" style="max-height:260px;overflow:auto"></div>
+          <div class="table-wrap" id="kv-list" style="padding:4px 8px"></div>
         </div>
 
         <!-- TAB 4: EXECUTION LOGS -->
         <div id="tab-logs" class="tab-pane hidden">
-          <div class="row" style="margin-bottom:8px;justify-content:space-between">
+          <div class="row" style="justify-content:space-between;margin-bottom:10px">
             <div class="row">
-              <select id="log-filter" style="width:140px">
+              <select id="log-filter" style="width:145px">
                 <option value="">Tất cả trạng thái</option>
                 <option value="success">success</option>
                 <option value="error">error</option>
                 <option value="ignored">ignored</option>
                 <option value="info">info</option>
               </select>
-              <input id="log-search" placeholder="Tìm theo chi tiết hoặc script..." style="width:220px" />
+              <input id="log-search" placeholder="Tìm chi tiết / script..." style="width:210px" />
             </div>
             <div class="row">
-              <label class="row" style="font-size:12px;cursor:pointer"><input id="auto-refresh-logs" type="checkbox" style="width:auto" /> Tự làm mới (5s)</label>
-              <button id="refresh-btn" class="sec sm">↻ Làm mới</button>
+              <label class="row" style="font-size:11.5px;cursor:pointer;gap:5px">
+                <input id="auto-refresh-logs" type="checkbox" style="width:auto" />
+                Tự làm mới 5s (chỉ logs)
+              </label>
+              <button id="refresh-btn" type="button" class="ghost sm">Làm mới</button>
             </div>
           </div>
-          <div style="overflow:auto;max-height:300px">
+          <div class="table-wrap">
             <table>
-              <thead><tr><th>Thời gian</th><th>Kịch bản</th><th>Trạng thái</th><th>ms</th><th>Chi tiết</th></tr></thead>
+              <thead>
+                <tr>
+                  <th style="width:88px">Giờ</th>
+                  <th style="width:150px">Kịch bản</th>
+                  <th style="width:92px">Trạng thái</th>
+                  <th style="width:68px">ms</th>
+                  <th>Chi tiết</th>
+                </tr>
+              </thead>
               <tbody id="logs-body"></tbody>
             </table>
           </div>
@@ -1807,440 +2660,1074 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
 
         <!-- TAB 5: SDK DOCS -->
         <div id="tab-sdk" class="tab-pane hidden">
-          <pre style="max-height:320px">SDK có sẵn bên trong VM Sandbox (không dùng require/process/fs):
-• event: { text, chatId, senderId, senderName, chatType, messageId, eventName, money?, raw }
-• reply(text, { parse_mode?: 'markdown' | 'html' })  // Chống gửi trùng 2 lần trong 1 lượt chạy
-• api.sendMessage(chatId, text, opts?)                // Tự cắt mỗi tin tối đa 2000 ký tự
-• api.sendPhoto(chatId, photoUrl, caption?, opts?)    // Tự chuyển SVG (VietQR) -> PNG thật + multipart
-• api.sendFile(chatId, fileUrl, fileName?, caption?)  // Gửi PDF/DOCX/ZIP...
-• api.sendVoice(chatId, voiceUrl)                     // Gửi file .aac
-• api.sendSticker(chatId, stickerId)                  // Sticker ID từ stickers.zaloapp.com
-• api.sendChatAction(chatId, 'typing')
-• api.call(methodName, jsonBody)                      // Gọi mọi endpoint bot-api.zaloplatforms.com
-• await kv.get(k) / await kv.set(k, v) / await kv.del(k)  // Lưu tách biệt theo (bot_id, script_id)
-• await http.fetchJson(url, opts) / await http.fetchText(url, opts) / await fetch(url, opts)
-• env                                                 // Parse từ Env JSON của Bot
-• Lệnh Owner Admin (UID gốc): /scripts và /switch &lt;script_id&gt;</pre>
+          <div class="sdk-grid">
+            <div class="sdk-card">
+              <code>event</code>
+              <span>Chứa text, chatId, senderId, senderName, chatType, messageId, eventName, money (nếu MONEY_RECEIVED), raw.</span>
+            </div>
+            <div class="sdk-card">
+              <code>reply(text, { parse_mode })</code>
+              <span>Trả lời chatId hiện tại, hỗ trợ markdown / html và tự chặn gọi trùng 2 lần trong cùng 1 lượt chạy.</span>
+            </div>
+            <div class="sdk-card">
+              <code>api.sendMessage / sendPhoto</code>
+              <span>sendMessage tự cắt đoạn 2000 ký tự. sendPhoto tự convert SVG (VietQR) sang PNG thật qua sharp và fallback multipart.</span>
+            </div>
+            <div class="sdk-card">
+              <code>api.sendFile / sendVoice / sendSticker</code>
+              <span>Gửi file tài liệu (giữ nguyên tên file gốc), audio .aac, sticker ID, sendChatAction typing hoặc api.call(method, body).</span>
+            </div>
+            <div class="sdk-card">
+              <code>kv.get(k) / kv.set(k, v) / kv.del(k)</code>
+              <span>Lưu dữ liệu JSON tách biệt theo từng cặp (bot_id, script_id). Namespace __bank__ dành riêng cho lịch sử giao dịch.</span>
+            </div>
+            <div class="sdk-card">
+              <code>http.fetchJson / fetchText / fetch / env</code>
+              <span>Gọi API ngoài (đã chặn localhost, private IP, metadata host) và đọc biến từ Env JSON của bot.</span>
+            </div>
+          </div>
         </div>
-      </div>
+      </section>
+    </main>
+  </div>
+</div>
+
+<!-- MODAL: TẠO BOT MỚI -->
+<div id="modal-new-bot" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="nb-heading">
+  <div class="modal-box">
+    <div class="card-head">
+      <h2 id="nb-heading">Tạo Bot mới</h2>
+      <button id="nb-close" type="button" class="ghost sm">Đóng</button>
+    </div>
+    <label class="lbl" for="nb-id">Bot ID (chữ thường, số, - hoặc _)</label>
+    <input id="nb-id" class="mono" placeholder="vd: shop-bot-2" />
+    <label class="lbl" for="nb-name">Tên Bot</label>
+    <input id="nb-name" placeholder="vd: Bot Bán Hàng Phụ" />
+    <label class="lbl" for="nb-token">Bot Token (có thể điền sau)</label>
+    <input id="nb-token" class="mono" type="password" placeholder="123456:abc-xyz..." />
+    <label class="lbl" for="nb-secret">Secret Token</label>
+    <div class="row-nowrap">
+      <input id="nb-secret" class="mono" />
+      <button id="nb-gen-secret" type="button" class="ghost sm">Tạo</button>
+    </div>
+    <div id="nb-err" style="color:var(--err);font-size:11.5px;margin-top:8px;min-height:16px"></div>
+    <div class="row" style="justify-content:flex-end;margin-top:12px">
+      <button id="nb-cancel" type="button" class="ghost">Hủy</button>
+      <button id="nb-create" type="button" class="ok">Tạo Bot</button>
+    </div>
+  </div>
+</div>
+
+<!-- MODAL: RESTORE BACKUP -->
+<div id="modal-restore" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="rs-heading">
+  <div class="modal-box">
+    <div class="card-head">
+      <h2 id="rs-heading">Restore dữ liệu từ Backup JSON</h2>
+      <button id="rs-close" type="button" class="ghost sm">Đóng</button>
+    </div>
+    <label class="lbl" for="rs-file">Chọn file .json</label>
+    <input id="rs-file" type="file" accept=".json,application/json" />
+    <label class="lbl" for="rs-text">Hoặc dán nội dung JSON</label>
+    <textarea id="rs-text" class="mono" rows="7" placeholder="{ &quot;bots&quot;: [...], &quot;scripts&quot;: [...] }"></textarea>
+    <div id="rs-preview" class="mono" style="font-size:11px;color:var(--ok);margin-top:8px"></div>
+    <div id="rs-err" style="color:var(--err);font-size:11.5px;margin-top:4px;min-height:16px"></div>
+    <div class="row" style="justify-content:flex-end;margin-top:10px">
+      <button id="rs-cancel" type="button" class="ghost">Hủy</button>
+      <button id="rs-confirm" type="button" class="warn">Xác nhận Restore</button>
+    </div>
+  </div>
+</div>
+
+<!-- MODAL: XÁC NHẬN -->
+<div id="modal-confirm" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="cf-title">
+  <div class="modal-box" style="max-width:420px">
+    <h2 id="cf-title" style="margin:0 0 8px;font-size:15px">Xác nhận</h2>
+    <p id="cf-msg" style="margin:0 0 18px;color:var(--mu);font-size:12.5px"></p>
+    <div class="row" style="justify-content:flex-end">
+      <button id="cf-cancel" type="button" class="ghost">Hủy</button>
+      <button id="cf-ok" type="button" class="err">Đồng ý</button>
     </div>
   </div>
 </div>
 
 <script>
-const storeKey = 'zbm_admin_key';
-let adminKey = localStorage.getItem(storeKey) || '';
-let stateData = null;
-let selectedBotId = 'default';
-let selectedScriptId = '';
-let savedCodeSnapshot = '';
-let autoRefreshTimer = null;
+(function () {
+  var STORE_KEY = 'zbm_admin_key';
+  var PREF_KEY = 'zbm_glass_prefs';
+  var adminKey = localStorage.getItem(STORE_KEY) || '';
+  var stateData = null;
+  var selectedBotId = 'default';
+  var selectedScriptId = '';
+  var savedCodeSnapshot = '';
+  var savedBotSecret = '';
+  var autoRefreshTimer = null;
+  var syntaxTimer = null;
+  var kvCache = [];
+  var confirmResolver = null;
 
-function esc(s) {
-  return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-}
+  var $ = function (id) { return document.getElementById(id); };
 
-function showToast(msg, type = 'ok') {
-  const el = document.getElementById('toast');
-  el.textContent = msg;
-  el.style.background = type === 'err' ? '#991b1b' : type === 'warn' ? '#92400e' : '#065f46';
-  el.style.color = '#fff';
-  el.style.display = 'block';
-  clearTimeout(el._t);
-  el._t = setTimeout(() => { el.style.display = 'none'; }, 2800);
-}
-
-async function apiReq(url, opts = {}) {
-  const res = await fetch(url, {
-    ...opts,
-    headers: { 'Content-Type': 'application/json', 'x-admin-key': adminKey, ...(opts.headers || {}) }
-  });
-  const data = await res.json();
-  if (res.status === 401 && url.startsWith('/api/overview')) {
-    localStorage.removeItem(storeKey);
-    document.getElementById('app').classList.add('hidden');
-    document.getElementById('login-box').classList.remove('hidden');
-    throw new Error('Sai Access Key');
-  }
-  if (!res.ok && data && data.error) throw new Error(data.error);
-  return data;
-}
-
-function updateCodeStats() {
-  const code = document.getElementById('s-code').value;
-  const lines = code ? code.split('\\n').length : 0;
-  document.getElementById('code-stats').textContent = lines + ' dòng | ' + code.length + ' ký tự | Tab: thụt lề, Ctrl+S: lưu';
-  document.getElementById('dirty-badge').classList.toggle('hidden', code === savedCodeSnapshot);
-}
-
-async function loadOverview() {
-  const data = await apiReq('/api/overview?botId=' + encodeURIComponent(selectedBotId));
-  stateData = data;
-  selectedBotId = data.selectedBotId;
-  document.getElementById('login-box').classList.add('hidden');
-  document.getElementById('app').classList.remove('hidden');
-
-  const bot = data.bots.find(b => b.id === selectedBotId) || data.bots[0];
-  const whUrl = bot.id === 'default' ? data.webhookBaseUrl : data.webhookBaseUrl + '/' + bot.id;
-  const bankBase = data.webhookBaseUrl.replace(/\\/webhook$/, '/api/money-received');
-  const bankUrl = bot.id === 'default' ? bankBase : bankBase + '/' + bot.id;
-
-  document.getElementById('storage-badge').textContent = 'DB: ' + data.storage.toUpperCase();
-  const stBadge = document.getElementById('bot-status-badge');
-  stBadge.textContent = bot.enabled ? 'BOT ĐANG BẬT' : 'BOT ĐANG TẮT';
-  stBadge.className = 'badge ' + (bot.enabled ? 'on' : 'off');
-  document.getElementById('sys-info').textContent = 'Owner Admin UID: ' + data.ownerAdminUid + ' | Active Script: ' + (bot.active_script_id || '(chưa bật)');
-  document.getElementById('wh-url-txt').textContent = whUrl;
-  document.getElementById('bank-url-txt').textContent = bankUrl;
-
-  const sel = document.getElementById('bot-select');
-  sel.innerHTML = data.bots.map(b => '<option value="' + esc(b.id) + '"' + (b.id === bot.id ? ' selected' : '') + '>' + esc(b.name) + ' (' + esc(b.id) + ')</option>').join('');
-
-  document.getElementById('b-id').value = bot.id;
-  document.getElementById('b-name').value = bot.name;
-  document.getElementById('b-token').value = bot.bot_token || '';
-  document.getElementById('b-secret').value = bot.secret_token || '';
-  document.getElementById('b-env').value = typeof bot.env_json === 'string' ? (bot.env_json || '{}') : JSON.stringify(bot.env_json || {}, null, 2);
-  document.getElementById('b-enabled').checked = Boolean(bot.enabled);
-
-  if (!selectedScriptId || !data.scripts.some(s => s.id === selectedScriptId)) {
-    selectedScriptId = bot.active_script_id || data.scripts[0]?.id || '';
+  function esc(s) {
+    return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) {
+      return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c];
+    });
   }
 
-  document.getElementById('sc-count').textContent = String(data.scripts.length);
-  document.getElementById('script-list').innerHTML = data.scripts.map(s => {
-    const isOn = s.id === bot.active_script_id;
-    const isSel = s.id === selectedScriptId;
-    return '<div class="item' + (isSel ? ' active' : '') + '" data-sid="' + esc(s.id) + '">' +
-      '<div class="row" style="justify-content:space-between"><b>' + esc(s.title) + '</b>' +
-      (isOn ? '<span class="badge on">ĐANG BẬT</span>' : '<span class="badge">v' + s.version + '</span>') + '</div>' +
-      '<div class="mono" style="font-size:11px;color:var(--mu);margin-top:2px">' + esc(s.id) + '</div></div>';
-  }).join('') || '<div style="color:var(--mu)">Chưa có kịch bản nào.</div>';
-
-  document.querySelectorAll('[data-sid]').forEach(el => {
-    el.onclick = () => { selectedScriptId = el.getAttribute('data-sid'); renderScriptEditor(); loadKv(); loadOverview(); };
-  });
-
-  renderScriptEditor();
-  renderLogs();
-  loadKv();
-}
-
-function renderScriptEditor() {
-  const sc = (stateData?.scripts || []).find(s => s.id === selectedScriptId);
-  if (!sc) return;
-  document.getElementById('s-id').value = sc.id;
-  document.getElementById('s-title').value = sc.title;
-  document.getElementById('s-desc').value = sc.description || '';
-  document.getElementById('s-code').value = sc.code || '';
-  savedCodeSnapshot = sc.code || '';
-  updateCodeStats();
-}
-
-function renderLogs() {
-  const filterStatus = document.getElementById('log-filter').value;
-  const q = document.getElementById('log-search').value.toLowerCase().trim();
-  const rows = (stateData?.logs || []).filter(l => {
-    if (filterStatus && l.status !== filterStatus) return false;
-    if (q && !String(l.detail || '').toLowerCase().includes(q) && !String(l.script_id || '').toLowerCase().includes(q)) return false;
-    return true;
-  });
-  document.getElementById('logs-body').innerHTML = rows.map(l => {
-    const cls = l.status === 'success' ? 'on' : l.status === 'error' ? 'off' : l.status === 'ignored' ? 'warn' : '';
-    return '<tr><td class="mono">' + esc(new Date(l.created_at).toLocaleTimeString('vi-VN')) + '</td>' +
-      '<td class="mono">' + esc(l.script_id || l.script_title || '-') + '</td>' +
-      '<td><span class="badge ' + cls + '">' + esc(l.status) + '</span></td>' +
-      '<td class="mono">' + l.duration_ms + '</td>' +
-      '<td style="word-break:break-word">' + esc(l.detail) + '</td></tr>';
-  }).join('') || '<tr><td colspan="5" style="color:var(--mu)">Không có log phù hợp.</td></tr>';
-}
-
-async function loadKv() {
-  const scopeVal = document.getElementById('kv-scope').value;
-  const scopeId = scopeVal === '__bank__' ? '__bank__' : selectedScriptId;
-  if (!scopeId) {
-    document.getElementById('kv-list').innerHTML = '<div style="color:var(--mu)">Chưa chọn kịch bản.</div>';
-    document.getElementById('kv-count').textContent = '0 keys';
-    return;
+  function randomHex(bytes) {
+    var arr = new Uint8Array(bytes || 16);
+    crypto.getRandomValues(arr);
+    return Array.from(arr, function (b) { return b.toString(16).padStart(2, '0'); }).join('');
   }
-  const res = await apiReq('/api/kv/' + encodeURIComponent(selectedBotId) + '/' + encodeURIComponent(scopeId));
-  document.getElementById('kv-count').textContent = res.items.length + ' keys';
-  document.getElementById('kv-list').innerHTML = res.items.map(it =>
-    '<div class="row" style="justify-content:space-between;border-bottom:1px solid #1e293b;padding:6px 0">' +
-    '<div style="flex:1;word-break:break-all"><b class="mono">' + esc(it.k) + '</b>: <span class="mono" style="color:#93c5fd">' + esc(JSON.stringify(it.v)) + '</span></div>' +
-    '<button class="err sm" data-kv-del="' + encodeURIComponent(it.k) + '">Xóa</button></div>'
-  ).join('') || '<div style="color:var(--mu)">(trống)</div>';
-  document.querySelectorAll('[data-kv-del]').forEach(b => {
-    b.onclick = async () => {
-      await apiReq('/api/kv/' + encodeURIComponent(selectedBotId) + '/' + encodeURIComponent(scopeId) + '/' + b.getAttribute('data-kv-del'), { method: 'DELETE' });
-      showToast('Đã xóa key');
-      loadKv();
+
+  function showToast(msg, type) {
+    var stack = $('toast-stack');
+    while (stack.children.length >= 4) stack.removeChild(stack.firstChild);
+    var el = document.createElement('div');
+    el.className = 'toast ' + (type || 'ok');
+    el.textContent = msg;
+    stack.appendChild(el);
+    setTimeout(function () {
+      if (el.parentNode) el.parentNode.removeChild(el);
+    }, 3200);
+  }
+
+  function copyText(text, label) {
+    if (navigator.clipboard && window.isSecureContext) {
+      navigator.clipboard.writeText(text).then(function () {
+        showToast('Đã copy ' + label, 'ok');
+      }).catch(function () {
+        fallbackCopy(text, label);
+      });
+    } else {
+      fallbackCopy(text, label);
+    }
+  }
+
+  function fallbackCopy(text, label) {
+    var ta = document.createElement('textarea');
+    ta.value = text;
+    ta.style.position = 'fixed';
+    ta.style.opacity = '0';
+    document.body.appendChild(ta);
+    ta.select();
+    try {
+      document.execCommand('copy');
+      showToast('Đã copy ' + label, 'ok');
+    } catch (e) {
+      showToast('Trình duyệt không cho phép copy tự động', 'warn');
+    }
+    document.body.removeChild(ta);
+  }
+
+  function askConfirm(title, message, okLabel, okClass) {
+    $('cf-title').textContent = title;
+    $('cf-msg').textContent = message;
+    var okBtn = $('cf-ok');
+    okBtn.textContent = okLabel || 'Đồng ý';
+    okBtn.className = okClass || 'err';
+    $('modal-confirm').classList.remove('hidden');
+    return new Promise(function (resolve) {
+      confirmResolver = resolve;
+    });
+  }
+
+  function closeConfirm(result) {
+    $('modal-confirm').classList.add('hidden');
+    if (confirmResolver) {
+      var fn = confirmResolver;
+      confirmResolver = null;
+      fn(result);
+    }
+  }
+
+  $('cf-cancel').onclick = function () { closeConfirm(false); };
+  $('cf-ok').onclick = function () { closeConfirm(true); };
+  $('modal-confirm').onclick = function (e) { if (e.target === $('modal-confirm')) closeConfirm(false); };
+
+  function forceLogout(errText) {
+    clearInterval(autoRefreshTimer);
+    autoRefreshTimer = null;
+    $('auto-refresh-logs').checked = false;
+    localStorage.removeItem(STORE_KEY);
+    adminKey = '';
+    $('app').classList.add('hidden');
+    $('login-box').classList.remove('hidden');
+    $('login-err').textContent = errText || 'Phiên đăng nhập đã hết hạn';
+  }
+
+  function apiReq(url, opts) {
+    opts = opts || {};
+    var headers = Object.assign({ 'Content-Type': 'application/json', 'x-admin-key': adminKey }, opts.headers || {});
+    return fetch(url, Object.assign({}, opts, { headers: headers })).then(function (res) {
+      return res.text().then(function (raw) {
+        var data = {};
+        try { data = raw ? JSON.parse(raw) : {}; }
+        catch (e) { data = { ok: false, error: 'HTTP ' + res.status + ' (phản hồi không phải JSON)' }; }
+        if (res.status === 401) {
+          forceLogout('Sai hoặc hết hạn Access Key');
+          throw new Error(data.error || 'Unauthorized');
+        }
+        if (!res.ok) throw new Error(data.error || ('HTTP ' + res.status));
+        return data;
+      });
+    });
+  }
+
+  /* Preferences Glass Blur & Backdrop Dim */
+  function applyGlassPrefs(prefs) {
+    var blur = Math.max(0, Math.min(22, Number(prefs.blur) || 0));
+    var dim = Math.max(0, Math.min(75, Number(prefs.dim) || 0));
+    document.documentElement.style.setProperty('--glass-blur', blur + 'px');
+    document.documentElement.style.setProperty('--scrim-alpha', String(dim / 100));
+    $('blur-range').value = String(blur);
+    $('blur-val').textContent = blur + 'px';
+    $('dim-range').value = String(dim);
+    $('dim-val').textContent = dim + '%';
+  }
+
+  var savedPrefs = { blur: 6, dim: 34 };
+  try {
+    var rawPrefs = localStorage.getItem(PREF_KEY);
+    if (rawPrefs) savedPrefs = Object.assign(savedPrefs, JSON.parse(rawPrefs));
+  } catch (e) {}
+  applyGlassPrefs(savedPrefs);
+
+  function saveGlassPrefs() {
+    var p = { blur: Number($('blur-range').value), dim: Number($('dim-range').value) };
+    applyGlassPrefs(p);
+    localStorage.setItem(PREF_KEY, JSON.stringify(p));
+  }
+  $('blur-range').oninput = saveGlassPrefs;
+  $('dim-range').oninput = saveGlassPrefs;
+  $('settings-btn').onclick = function (e) {
+    e.stopPropagation();
+    $('settings-pop').classList.toggle('hidden');
+  };
+  document.addEventListener('click', function (e) {
+    var pop = $('settings-pop');
+    if (!pop.classList.contains('hidden') && !pop.contains(e.target) && e.target !== $('settings-btn')) {
+      pop.classList.add('hidden');
+    }
+  });
+
+  /* Video Play/Pause */
+  var bgVideo = $('bg-video');
+  var playSvg = '<svg viewBox="0 0 24 24"><polygon points="5 3 19 12 5 21 5 3"/></svg>';
+  var pauseSvg = '<svg viewBox="0 0 24 24"><rect x="6" y="4" width="4" height="16"/><rect x="14" y="4" width="4" height="16"/></svg>';
+  function syncVideoIcon() {
+    $('video-toggle-btn').innerHTML = bgVideo.paused ? playSvg : pauseSvg;
+  }
+  $('video-toggle-btn').onclick = function () {
+    if (bgVideo.paused) bgVideo.play().catch(function () {});
+    else bgVideo.pause();
+    syncVideoIcon();
+  };
+  if (window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
+    bgVideo.pause();
+    syncVideoIcon();
+  }
+
+  /* Editor helpers */
+  function isEditorDirty() {
+    return $('s-code').value !== savedCodeSnapshot;
+  }
+
+  function updateGutterAndStats() {
+    var ed = $('s-code');
+    var val = ed.value;
+    var lines = val ? val.split('\n').length : 1;
+    var nums = '';
+    for (var i = 1; i <= lines; i++) nums += (i === 1 ? '' : '\n') + i;
+    $('s-gutter').textContent = nums;
+
+    var pos = ed.selectionStart || 0;
+    var before = val.slice(0, pos).split('\n');
+    var ln = before.length;
+    var col = before[before.length - 1].length + 1;
+    $('code-stats').textContent = 'Ln ' + ln + ', Col ' + col + ' • ' + lines + ' dòng • ' + val.length + ' ký tự • Tab thụt lề, Ctrl+S lưu';
+    $('dirty-badge').classList.toggle('hidden', !isEditorDirty());
+
+    clearTimeout(syntaxTimer);
+    syntaxTimer = setTimeout(checkClientSyntax, 280);
+  }
+
+  function checkClientSyntax() {
+    var badge = $('syntax-badge');
+    var code = $('s-code').value;
+    try {
+      new Function('return (async function () {\n"use strict";\n' + code + '\n});');
+      badge.textContent = 'Cú pháp OK';
+      badge.className = 'badge on';
+      badge.title = '';
+    } catch (e) {
+      badge.textContent = 'Lỗi cú pháp';
+      badge.className = 'badge off';
+      badge.title = e.message;
+    }
+  }
+
+  function updateEnvBadge() {
+    var badge = $('env-status');
+    var s = $('b-env').value.trim();
+    if (!s) {
+      badge.textContent = 'Trống';
+      badge.className = 'badge warn';
+      return;
+    }
+    try {
+      var parsed = JSON.parse(s);
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('Không phải object');
+      badge.textContent = 'JSON OK';
+      badge.className = 'badge on';
+    } catch (e) {
+      badge.textContent = 'JSON lỗi';
+      badge.className = 'badge off';
+    }
+  }
+
+  function getCurrentBot() {
+    if (!stateData || !stateData.bots) return null;
+    return stateData.bots.find(function (b) { return b.id === selectedBotId; }) || stateData.bots[0] || null;
+  }
+
+  function renderKpis(bot) {
+    var scripts = (stateData && stateData.scripts) || [];
+    var logs = (stateData && stateData.logs) || [];
+    $('kpi-bot').textContent = bot ? (bot.enabled ? 'ONLINE' : 'TẮT') : '—';
+    $('kpi-bot').style.color = bot && bot.enabled ? '#6ee7b7' : '#fda4af';
+    $('kpi-bot-sub').textContent = 'active: ' + ((bot && bot.active_script_id) || 'none');
+
+    $('kpi-scripts').textContent = String(scripts.length);
+    $('kpi-scripts-sub').textContent = bot ? ('Bot: ' + bot.id) : '—';
+
+    var okCount = 0, errCount = 0, sumMs = 0;
+    for (var i = 0; i < logs.length; i++) {
+      if (logs[i].status === 'success') okCount++;
+      else if (logs[i].status === 'error') errCount++;
+      sumMs += Number(logs[i].duration_ms) || 0;
+    }
+    $('kpi-logs').textContent = String(logs.length);
+    $('kpi-logs-sub').textContent = okCount + ' OK / ' + errCount + ' Lỗi';
+    $('kpi-latency').textContent = (logs.length ? Math.round(sumMs / logs.length) : 0) + ' ms';
+  }
+
+  function renderScriptList() {
+    var bot = getCurrentBot();
+    var activeId = (bot && bot.active_script_id) || '';
+    var q = $('sc-search').value.trim().toLowerCase();
+    var all = (stateData && stateData.scripts) || [];
+    $('sc-count').textContent = String(all.length);
+
+    var filtered = all.filter(function (s) {
+      if (!q) return true;
+      return String(s.id).toLowerCase().includes(q) || String(s.title).toLowerCase().includes(q);
+    });
+
+    $('script-list').innerHTML = filtered.map(function (s) {
+      var isOn = s.id === activeId;
+      var isSel = s.id === selectedScriptId;
+      return '<div class="sc-item' + (isSel ? ' selected' : '') + (isOn ? ' running' : '') + '" data-sid="' + esc(s.id) + '">' +
+        '<div class="row" style="justify-content:space-between;flex-wrap:nowrap">' +
+        '<span class="sc-title" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">' + esc(s.title) + '</span>' +
+        (isOn ? '<span class="badge on">BẬT</span>' : '<span class="badge">v' + esc(s.version || 1) + '</span>') +
+        '</div>' +
+        '<div class="sc-meta mono">' + esc(s.id) + '</div>' +
+        '</div>';
+    }).join('') || '<div style="color:var(--mu);font-size:12px;padding:6px">Không tìm thấy kịch bản.</div>';
+
+    var items = $('script-list').querySelectorAll('[data-sid]');
+    items.forEach(function (el) {
+      el.onclick = function () {
+        var nextId = el.getAttribute('data-sid');
+        if (nextId === selectedScriptId) return;
+        var proceed = function () {
+          selectedScriptId = nextId;
+          renderScriptList();
+          renderScriptEditor();
+          loadKv();
+        };
+        if (isEditorDirty()) {
+          askConfirm('Bỏ thay đổi chưa lưu?', 'Code trong trình sửa chưa được lưu. Chuyển kịch bản sẽ mất phần vừa sửa.', 'Bỏ & chuyển', 'warn')
+            .then(function (yes) { if (yes) proceed(); });
+        } else {
+          proceed();
+        }
+      };
+    });
+  }
+
+  function renderScriptEditor() {
+    var bot = getCurrentBot();
+    var activeId = (bot && bot.active_script_id) || '';
+    var sc = ((stateData && stateData.scripts) || []).find(function (s) { return s.id === selectedScriptId; });
+    if (!sc) {
+      $('s-id').value = '';
+      $('s-title').value = '';
+      $('s-desc').value = '';
+      $('s-code').value = '';
+      savedCodeSnapshot = '';
+      $('activate-sc-btn').disabled = true;
+      $('del-sc-btn').disabled = true;
+      $('deactivate-sc-btn').classList.add('hidden');
+      updateGutterAndStats();
+      return;
+    }
+    $('s-id').value = sc.id;
+    $('s-title').value = sc.title || '';
+    $('s-desc').value = sc.description || '';
+    $('s-code').value = sc.code || '';
+    savedCodeSnapshot = sc.code || '';
+    $('activate-sc-btn').disabled = (sc.id === activeId);
+    $('activate-sc-btn').textContent = (sc.id === activeId) ? 'Đang chạy' : 'Kích hoạt';
+    $('del-sc-btn').disabled = false;
+    $('deactivate-sc-btn').classList.toggle('hidden', sc.id !== activeId);
+    updateGutterAndStats();
+  }
+
+  function renderLogs() {
+    var filterStatus = $('log-filter').value;
+    var q = $('log-search').value.trim().toLowerCase();
+    var logs = (stateData && stateData.logs) || [];
+    var rows = logs.filter(function (l) {
+      if (filterStatus && l.status !== filterStatus) return false;
+      if (q && !String(l.detail || '').toLowerCase().includes(q) && !String(l.script_id || '').toLowerCase().includes(q) && !String(l.script_title || '').toLowerCase().includes(q)) return false;
+      return true;
+    });
+    $('logs-body').innerHTML = rows.map(function (l) {
+      var d = new Date(l.created_at);
+      var timeStr = isNaN(d.getTime()) ? '-' : d.toLocaleTimeString('vi-VN');
+      var cls = l.status === 'success' ? 'on' : l.status === 'error' ? 'off' : l.status === 'ignored' ? 'warn' : 'info';
+      return '<tr>' +
+        '<td class="mono" style="white-space:nowrap">' + esc(timeStr) + '</td>' +
+        '<td class="mono" style="word-break:break-word">' + esc(l.script_id || l.script_title || '-') + '</td>' +
+        '<td><span class="badge ' + cls + '">' + esc(l.status) + '</span></td>' +
+        '<td class="mono">' + esc(l.duration_ms != null ? l.duration_ms : 0) + '</td>' +
+        '<td style="word-break:break-word">' + esc(l.detail) + '</td>' +
+        '</tr>';
+    }).join('') || '<tr><td colspan="5" style="color:var(--mu);text-align:center;padding:18px">Không có log phù hợp.</td></tr>';
+  }
+
+  function renderKvList() {
+    var q = $('kv-search').value.trim().toLowerCase();
+    var filtered = kvCache.filter(function (it) {
+      if (!q) return true;
+      return String(it.k || '').toLowerCase().includes(q);
+    });
+    $('kv-count').textContent = filtered.length + ' / ' + kvCache.length + ' keys';
+    $('kv-list').innerHTML = filtered.map(function (it) {
+      return '<div class="kv-row">' +
+        '<div style="flex:1;min-width:0">' +
+        '<div class="mono" style="font-weight:600;word-break:break-all">' + esc(it.k) + '</div>' +
+        '<div class="kv-val mono">' + esc(JSON.stringify(it.v, null, 2)) + '</div>' +
+        '</div>' +
+        '<button type="button" class="err sm" data-kv-del="' + esc(it.k) + '">Xóa</button>' +
+        '</div>';
+    }).join('') || '<div style="color:var(--mu);padding:16px;text-align:center">Không có dữ liệu KV.</div>';
+
+    var scopeVal = $('kv-scope').value;
+    var scopeId = scopeVal === '__bank__' ? '__bank__' : selectedScriptId;
+    $('kv-list').querySelectorAll('[data-kv-del]').forEach(function (btn) {
+      btn.onclick = function () {
+        var key = btn.getAttribute('data-kv-del');
+        apiReq('/api/kv/' + encodeURIComponent(selectedBotId) + '/' + encodeURIComponent(scopeId) + '?key=' + encodeURIComponent(key), { method: 'DELETE' })
+          .then(function () {
+            showToast('Đã xóa key ' + key, 'ok');
+            loadKv();
+          })
+          .catch(function (e) { showToast(e.message, 'err'); });
+      };
+    });
+  }
+
+  function loadKv() {
+    var scopeVal = $('kv-scope').value;
+    var scopeId = scopeVal === '__bank__' ? '__bank__' : selectedScriptId;
+    if (!scopeId) {
+      kvCache = [];
+      renderKvList();
+      return Promise.resolve();
+    }
+    return apiReq('/api/kv/' + encodeURIComponent(selectedBotId) + '/' + encodeURIComponent(scopeId))
+      .then(function (res) {
+        kvCache = res.items || [];
+        renderKvList();
+      })
+      .catch(function (e) {
+        showToast('Lỗi tải KV: ' + e.message, 'err');
+      });
+  }
+
+  function loadLogsOnly() {
+    if (!adminKey || !selectedBotId) return Promise.resolve();
+    return apiReq('/api/logs?botId=' + encodeURIComponent(selectedBotId) + '&limit=100')
+      .then(function (res) {
+        if (!stateData) return;
+        stateData.logs = res.logs || [];
+        if (res.botMeta) {
+          var b = getCurrentBot();
+          if (b && b.id === res.botMeta.id) {
+            b.enabled = res.botMeta.enabled;
+            b.active_script_id = res.botMeta.active_script_id;
+          }
+        }
+        renderKpis(getCurrentBot());
+        renderLogs();
+      })
+      .catch(function () {});
+  }
+
+  function loadOverview(preserveEditor) {
+    return apiReq('/api/overview?botId=' + encodeURIComponent(selectedBotId))
+      .then(function (data) {
+        stateData = data;
+        selectedBotId = data.selectedBotId;
+        $('login-box').classList.add('hidden');
+        $('app').classList.remove('hidden');
+
+        var bot = getCurrentBot();
+        var whUrl = bot.id === 'default' ? data.webhookBaseUrl : (data.webhookBaseUrl + '/' + bot.id);
+        var bankBase = data.webhookBaseUrl.replace(/\/webhook$/, '/api/money-received');
+        var bankUrl = bot.id === 'default' ? bankBase : (bankBase + '/' + bot.id);
+
+        $('storage-badge').textContent = 'DB: ' + String(data.storage || '').toUpperCase();
+        var dot = $('status-dot');
+        dot.className = 'status-dot' + (bot.enabled ? '' : ' off');
+        var stBadge = $('bot-status-badge');
+        stBadge.textContent = bot.enabled ? 'ONLINE' : 'TẮT';
+        stBadge.className = 'badge ' + (bot.enabled ? 'on' : 'off');
+        $('secret-warn-badge').classList.toggle('hidden', Boolean(bot.secret_token));
+        $('sys-info').textContent = 'Owner UID: ' + data.ownerAdminUid + ' • Active: ' + (bot.active_script_id || 'none');
+        $('wh-url-txt').textContent = whUrl;
+        $('bank-url-txt').textContent = bankUrl;
+
+        $('bot-select').innerHTML = data.bots.map(function (b) {
+          return '<option value="' + esc(b.id) + '"' + (b.id === bot.id ? ' selected' : '') + '>' + esc(b.name) + ' (' + esc(b.id) + ')</option>';
+        }).join('');
+
+        $('b-id').value = bot.id;
+        $('b-name').value = bot.name;
+        $('b-token').value = bot.bot_token || '';
+        $('b-secret').value = bot.secret_token || '';
+        savedBotSecret = bot.secret_token || '';
+        $('b-env').value = typeof bot.env_json === 'string' ? (bot.env_json || '{}') : JSON.stringify(bot.env_json || {}, null, 2);
+        $('b-enabled').checked = Boolean(bot.enabled);
+        $('del-bot-btn').disabled = (bot.id === 'default');
+        updateEnvBadge();
+
+        if (!preserveEditor || (selectedScriptId && !data.scripts.some(function (s) { return s.id === selectedScriptId; }))) {
+          if (!selectedScriptId || !data.scripts.some(function (s) { return s.id === selectedScriptId; })) {
+            selectedScriptId = bot.active_script_id || (data.scripts[0] && data.scripts[0].id) || '';
+          }
+          renderScriptEditor();
+        } else {
+          var activeId = bot.active_script_id || '';
+          $('activate-sc-btn').disabled = !selectedScriptId || (selectedScriptId === activeId);
+          $('activate-sc-btn').textContent = (selectedScriptId && selectedScriptId === activeId) ? 'Đang chạy' : 'Kích hoạt';
+          $('deactivate-sc-btn').classList.toggle('hidden', !selectedScriptId || selectedScriptId !== activeId);
+        }
+
+        renderKpis(bot);
+        renderScriptList();
+        renderLogs();
+        loadKv();
+      });
+  }
+
+  /* Event Bindings */
+  $('login-toggle-btn').onclick = function () {
+    var el = $('admin-key-in');
+    el.type = el.type === 'password' ? 'text' : 'password';
+  };
+  $('login-btn').onclick = function () {
+    adminKey = $('admin-key-in').value.trim();
+    if (!adminKey) {
+      $('login-err').textContent = 'Vui lòng nhập Access Key';
+      return;
+    }
+    $('login-err').textContent = '';
+    loadOverview(false).then(function () {
+      localStorage.setItem(STORE_KEY, adminKey);
+      showToast('Đăng nhập thành công', 'ok');
+    }).catch(function (e) {
+      $('login-err').textContent = e.message;
+    });
+  };
+  $('admin-key-in').addEventListener('keydown', function (e) {
+    if (e.key === 'Enter') $('login-btn').click();
+  });
+  $('logout-btn').onclick = function () {
+    forceLogout('');
+    $('login-err').textContent = '';
+  };
+
+  $('bot-select').onchange = function (e) {
+    var nextBot = e.target.value;
+    var doSwitch = function () {
+      selectedBotId = nextBot;
+      selectedScriptId = '';
+      $('sync-out').classList.add('hidden');
+      loadOverview(false);
+    };
+    if (isEditorDirty()) {
+      askConfirm('Bỏ thay đổi chưa lưu?', 'Bạn đang sửa dở code. Chuyển bot sẽ bỏ phần chưa lưu.', 'Chuyển bot', 'warn')
+        .then(function (yes) {
+          if (yes) doSwitch();
+          else $('bot-select').value = selectedBotId;
+        });
+    } else {
+      doSwitch();
+    }
+  };
+
+  $('toggle-token-btn').onclick = function () {
+    var el = $('b-token');
+    el.type = el.type === 'password' ? 'text' : 'password';
+  };
+  $('toggle-secret-btn').onclick = function () {
+    var el = $('b-secret');
+    el.type = el.type === 'password' ? 'text' : 'password';
+  };
+  $('gen-secret-btn').onclick = function () {
+    $('b-secret').value = randomHex(16);
+    $('b-secret').type = 'text';
+    showToast('Đã tạo secret mới — nhớ bấm Lưu cấu hình', 'warn');
+  };
+  $('b-env').oninput = updateEnvBadge;
+  $('fmt-env-btn').onclick = function () {
+    try {
+      var parsed = JSON.parse($('b-env').value.trim() || '{}');
+      $('b-env').value = JSON.stringify(parsed, null, 2);
+      updateEnvBadge();
+      showToast('Đã format Env JSON', 'ok');
+    } catch (e) {
+      showToast('Env JSON không hợp lệ: ' + e.message, 'err');
+    }
+  };
+
+  $('copy-wh-btn').onclick = function () { copyText($('wh-url-txt').textContent, 'Webhook URL'); };
+  $('copy-bank-btn').onclick = function () { copyText($('bank-url-txt').textContent, 'Bank Hook URL'); };
+  $('copy-test-btn').onclick = function () { copyText($('test-out').textContent, 'kết quả test'); };
+
+  /* Modal: New Bot */
+  function closeNewBotModal() { $('modal-new-bot').classList.add('hidden'); }
+  $('new-bot-btn').onclick = function () {
+    $('nb-id').value = '';
+    $('nb-name').value = '';
+    $('nb-token').value = '';
+    $('nb-secret').value = randomHex(16);
+    $('nb-err').textContent = '';
+    $('modal-new-bot').classList.remove('hidden');
+    $('nb-id').focus();
+  };
+  $('nb-gen-secret').onclick = function () { $('nb-secret').value = randomHex(16); };
+  $('nb-close').onclick = closeNewBotModal;
+  $('nb-cancel').onclick = closeNewBotModal;
+  $('modal-new-bot').onclick = function (e) { if (e.target === $('modal-new-bot')) closeNewBotModal(); };
+  $('nb-create').onclick = function () {
+    var id = $('nb-id').value.trim();
+    if (!id) { $('nb-err').textContent = 'Nhập Bot ID'; return; }
+    apiReq('/api/bots', {
+      method: 'POST',
+      body: JSON.stringify({
+        id: id,
+        name: $('nb-name').value.trim() || ('Bot ' + id),
+        bot_token: $('nb-token').value.trim(),
+        secret_token: $('nb-secret').value.trim(),
+        enabled: true
+      })
+    }).then(function (r) {
+      closeNewBotModal();
+      selectedBotId = r.bot.id;
+      selectedScriptId = '';
+      showToast('Đã tạo bot ' + r.bot.id, 'ok');
+      loadOverview(false);
+    }).catch(function (e) { $('nb-err').textContent = e.message; });
+  };
+
+  $('save-bot-btn').onclick = function () {
+    var envStr = $('b-env').value.trim() || '{}';
+    try {
+      var p = JSON.parse(envStr);
+      if (!p || typeof p !== 'object' || Array.isArray(p)) throw new Error('Phải là JSON object');
+    } catch (e) {
+      showToast('Env JSON lỗi: ' + e.message, 'err');
+      return;
+    }
+    apiReq('/api/bots', {
+      method: 'POST',
+      body: JSON.stringify({
+        id: $('b-id').value,
+        name: $('b-name').value.trim(),
+        bot_token: $('b-token').value.trim(),
+        secret_token: $('b-secret').value.trim(),
+        env_json: envStr,
+        enabled: $('b-enabled').checked
+      })
+    }).then(function () {
+      showToast('Đã lưu cấu hình Bot', 'ok');
+      loadOverview(true);
+    }).catch(function (e) { showToast(e.message, 'err'); });
+  };
+
+  $('del-bot-btn').onclick = function () {
+    if (selectedBotId === 'default') return;
+    askConfirm('Xóa bot "' + selectedBotId + '"?', 'Toàn bộ kịch bản, KV và logs của bot này sẽ bị xóa vĩnh viễn.', 'Xóa vĩnh viễn', 'err')
+      .then(function (yes) {
+        if (!yes) return;
+        apiReq('/api/bots/' + encodeURIComponent(selectedBotId), { method: 'DELETE' })
+          .then(function () {
+            selectedBotId = 'default';
+            selectedScriptId = '';
+            showToast('Đã xóa bot', 'ok');
+            loadOverview(false);
+          })
+          .catch(function (e) { showToast(e.message, 'err'); });
+      });
+  };
+
+  $('sync-zalo-btn').onclick = function () {
+    var out = $('sync-out');
+    out.classList.remove('hidden');
+    out.textContent = 'Đang gọi getMe & setWebhook lên Zalo...';
+    apiReq('/api/bots/' + encodeURIComponent(selectedBotId) + '/zalo-sync', { method: 'POST' })
+      .then(function (r) {
+        out.textContent = JSON.stringify(r, null, 2);
+        showToast(r.ok ? 'Đồng bộ Zalo thành công' : 'Đồng bộ có lỗi, xem chi tiết', r.ok ? 'ok' : 'warn');
+        loadLogsOnly();
+      })
+      .catch(function (e) {
+        out.textContent = e.message;
+        showToast(e.message, 'err');
+      });
+  };
+
+  /* Script Actions */
+  $('sc-search').oninput = renderScriptList;
+  $('new-sc-btn').onclick = function () {
+    var makeNew = function () {
+      selectedScriptId = '';
+      $('s-id').value = 'script-' + String(Date.now()).slice(-4);
+      $('s-title').value = 'Kịch bản mới';
+      $('s-desc').value = '';
+      $('s-code').value = 'const text = (event.text || "").trim();\nif (text === "/ping") return reply("Pong!");\nreturn reply("Xin chào từ kịch bản mới!");\n';
+      savedCodeSnapshot = '';
+      $('activate-sc-btn').disabled = true;
+      $('activate-sc-btn').textContent = 'Kích hoạt';
+      $('deactivate-sc-btn').classList.add('hidden');
+      $('del-sc-btn').disabled = true;
+      renderScriptList();
+      updateGutterAndStats();
+      $('s-id').focus();
+    };
+    if (isEditorDirty()) {
+      askConfirm('Tạo kịch bản mới?', 'Code đang mở chưa lưu. Tạo mới sẽ ghi đè nội dung trình sửa.', 'Tạo mới', 'warn')
+        .then(function (yes) { if (yes) makeNew(); });
+    } else {
+      makeNew();
+    }
+  };
+
+  $('save-sc-btn').onclick = function () {
+    var id = $('s-id').value.trim();
+    if (!id) { showToast('Thiếu Script ID', 'err'); return; }
+    apiReq('/api/scripts', {
+      method: 'POST',
+      body: JSON.stringify({
+        id: id,
+        bot_id: selectedBotId,
+        title: $('s-title').value.trim() || id,
+        description: $('s-desc').value.trim(),
+        code: $('s-code').value
+      })
+    }).then(function (r) {
+      selectedScriptId = r.script.id;
+      savedCodeSnapshot = r.script.code;
+      updateGutterAndStats();
+      if (r.warning) {
+        showToast('Đã lưu v' + r.script.version + ' (cảnh báo cú pháp: ' + r.warning + ')', 'warn');
+      } else {
+        showToast('Đã lưu ' + r.script.id + ' (v' + r.script.version + ')', 'ok');
+      }
+      loadOverview(true);
+    }).catch(function (e) { showToast(e.message, 'err'); });
+  };
+
+  $('activate-sc-btn').onclick = function () {
+    if (!selectedScriptId) { showToast('Hãy lưu hoặc chọn 1 kịch bản trước', 'warn'); return; }
+    apiReq('/api/bots/' + encodeURIComponent(selectedBotId) + '/activate', {
+      method: 'POST',
+      body: JSON.stringify({ scriptId: selectedScriptId })
+    }).then(function () {
+      showToast('Đã kích hoạt: ' + selectedScriptId, 'ok');
+      loadOverview(true);
+    }).catch(function (e) { showToast(e.message, 'err'); });
+  };
+
+  $('deactivate-sc-btn').onclick = function () {
+    apiReq('/api/bots/' + encodeURIComponent(selectedBotId) + '/activate', {
+      method: 'POST',
+      body: JSON.stringify({ scriptId: '' })
+    }).then(function () {
+      showToast('Đã tắt kịch bản active', 'warn');
+      loadOverview(true);
+    }).catch(function (e) { showToast(e.message, 'err'); });
+  };
+
+  $('del-sc-btn').onclick = function () {
+    if (!selectedScriptId) return;
+    askConfirm('Xóa kịch bản "' + selectedScriptId + '"?', 'Kịch bản và toàn bộ KV riêng của nó sẽ bị xóa.', 'Xóa', 'err')
+      .then(function (yes) {
+        if (!yes) return;
+        apiReq('/api/scripts/' + encodeURIComponent(selectedScriptId), { method: 'DELETE' })
+          .then(function () {
+            selectedScriptId = '';
+            showToast('Đã xóa kịch bản', 'ok');
+            loadOverview(false);
+          })
+          .catch(function (e) { showToast(e.message, 'err'); });
+      });
+  };
+
+  /* Zen fullscreen editor */
+  $('zen-btn').onclick = function () {
+    var card = $('editor-card');
+    var on = card.classList.toggle('zen');
+    $('zen-btn').textContent = on ? 'Thu nhỏ' : 'Phóng to';
+    $('s-code').focus();
+  };
+
+  /* Code Editor keyboard & gutter sync */
+  var codeBox = $('s-code');
+  codeBox.addEventListener('input', updateGutterAndStats);
+  codeBox.addEventListener('click', updateGutterAndStats);
+  codeBox.addEventListener('keyup', updateGutterAndStats);
+  codeBox.addEventListener('scroll', function () {
+    $('s-gutter').scrollTop = codeBox.scrollTop;
+  });
+  codeBox.addEventListener('keydown', function (e) {
+    if (e.key === 'Tab') {
+      e.preventDefault();
+      var start = codeBox.selectionStart;
+      var end = codeBox.selectionEnd;
+      if (e.shiftKey && codeBox.value.slice(Math.max(0, start - 2), start) === '  ') {
+        codeBox.value = codeBox.value.slice(0, start - 2) + codeBox.value.slice(start);
+        codeBox.selectionStart = codeBox.selectionEnd = start - 2;
+      } else {
+        codeBox.value = codeBox.value.slice(0, start) + '  ' + codeBox.value.slice(end);
+        codeBox.selectionStart = codeBox.selectionEnd = start + 2;
+      }
+      updateGutterAndStats();
+    } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
+      e.preventDefault();
+      $('save-sc-btn').click();
+    } else if (e.key === 'Escape' && $('editor-card').classList.contains('zen')) {
+      $('editor-card').classList.remove('zen');
+      $('zen-btn').textContent = 'Phóng to';
+    }
+  });
+
+  /* Snippets */
+  var SNIPPETS = {
+    reply: '\nawait reply("Nội dung phản hồi", { parse_mode: "markdown" });\n',
+    vietqr: '\nconst qrUrl = "https://img.vietqr.io/image/970422-0123456789-compact2.png?amount=50000&addInfo=NAP1024";\nawait api.sendPhoto(event.chatId, qrUrl, "Quét mã VietQR để thanh toán");\n',
+    file: '\nawait api.sendFile(event.chatId, "https://www.w3.org/WAI/ER/tests/xhtml/testfiles/resources/pdf/dummy.pdf", "tailieu.pdf", "Tài liệu của bạn");\n',
+    kv: '\nconst count = ((await kv.get("count:" + event.senderId)) || 0) + 1;\nawait kv.set("count:" + event.senderId, count);\n',
+    money: '\nif (event.eventName === "MONEY_RECEIVED") {\n  const { amount, orderCode, txId } = event.money || {};\n  await kv.set("paid:" + (orderCode || txId), { amount, txId, at: new Date().toISOString() });\n  return reply("Đã duyệt tự động đơn " + (orderCode || txId) + " (+" + amount + "đ)");\n}\n',
+    gemini: '\nconst url = "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=" + encodeURIComponent(env.GEMINI_API_KEY || "");\nconst ai = await http.fetchJson(url, { method: "POST", body: { contents: [{ parts: [{ text: event.text }] }] } });\nreturn reply(ai.data?.candidates?.[0]?.content?.parts?.[0]?.text || "Không có phản hồi");\n'
+  };
+  document.querySelectorAll('[data-snip]').forEach(function (btn) {
+    btn.onclick = function () {
+      var snip = SNIPPETS[btn.getAttribute('data-snip')] || '';
+      var start = codeBox.selectionStart || codeBox.value.length;
+      var end = codeBox.selectionEnd || start;
+      codeBox.value = codeBox.value.slice(0, start) + snip + codeBox.value.slice(end);
+      codeBox.focus();
+      updateGutterAndStats();
     };
   });
-}
 
-// Tabs
-document.querySelectorAll('.tab-btn').forEach(btn => {
-  btn.onclick = () => {
-    document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
-    document.querySelectorAll('.tab-pane').forEach(p => p.classList.add('hidden'));
-    btn.classList.add('active');
-    document.getElementById(btn.getAttribute('data-tab')).classList.remove('hidden');
+  /* Tabs */
+  document.querySelectorAll('.tab-btn').forEach(function (btn) {
+    btn.onclick = function () {
+      document.querySelectorAll('.tab-btn').forEach(function (b) { b.classList.remove('active'); });
+      document.querySelectorAll('.tab-pane').forEach(function (p) { p.classList.add('hidden'); });
+      btn.classList.add('active');
+      var target = btn.getAttribute('data-tab');
+      $(target).classList.remove('hidden');
+      if (target === 'tab-kv') loadKv();
+      if (target === 'tab-logs') loadLogsOnly();
+    };
+  });
+
+  /* Simulator */
+  $('t-event').onchange = function (e) {
+    var isMoney = e.target.value === 'MONEY_RECEIVED';
+    $('t-amount').classList.toggle('hidden', !isMoney);
+    $('t-order').classList.toggle('hidden', !isMoney);
+    $('t-text').placeholder = isMoney
+      ? 'Nội dung biến động số dư (VD: TK 0123xxx +50,000VND ND: NAP1024)'
+      : 'Tin nhắn thử nghiệm (/help, /qr 50000 NAP1024...)';
   };
-});
-
-// Snippets
-const SNIPPETS = {
-  reply: '\\nawait reply("Nội dung phản hồi", { parse_mode: "markdown" });\\n',
-  vietqr: '\\nconst qrUrl = "https://img.vietqr.io/image/970422-0123456789-compact2.png?amount=50000&addInfo=NAP1024";\\nawait api.sendPhoto(event.chatId, qrUrl, "🏦 Quét mã VietQR để thanh toán");\\n',
-  file: '\\nawait api.sendFile(event.chatId, "https://www.w3.org/WAI/ER/tests/xhtml/testfiles/resources/pdf/dummy.pdf", "tailieu.pdf", "📄 Tài liệu của bạn");\\n',
-  kv: '\\nconst count = ((await kv.get("count:" + event.senderId)) || 0) + 1;\\nawait kv.set("count:" + event.senderId, count);\\n',
-  money: '\\nif (event.eventName === "MONEY_RECEIVED") {\\n  const { amount, orderCode, txId } = event.money || {};\\n  await kv.set("paid:" + (orderCode || txId), { amount, txId, at: new Date().toISOString() });\\n  return reply("✅ Đã duyệt tự động đơn " + (orderCode || txId) + " (+" + amount + "đ)");\\n}\\n',
-  gemini: '\\nconst url = "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=" + encodeURIComponent(env.GEMINI_API_KEY || "");\\nconst ai = await http.fetchJson(url, { method: "POST", body: { contents: [{ parts: [{ text: event.text }] }] } });\\nreturn reply(ai.data?.candidates?.[0]?.content?.parts?.[0]?.text || "Không có phản hồi");\\n'
-};
-document.querySelectorAll('[data-snip]').forEach(btn => {
-  btn.onclick = () => {
-    const ed = document.getElementById('s-code');
-    const snip = SNIPPETS[btn.getAttribute('data-snip')] || '';
-    const start = ed.selectionStart || ed.value.length;
-    ed.value = ed.value.slice(0, start) + snip + ed.value.slice(ed.selectionEnd || start);
-    ed.focus();
-    updateCodeStats();
-  };
-});
-
-// Code Editor shortcuts: Tab & Ctrl+S
-const codeBox = document.getElementById('s-code');
-codeBox.addEventListener('input', updateCodeStats);
-codeBox.addEventListener('keydown', (e) => {
-  if (e.key === 'Tab') {
-    e.preventDefault();
-    const s = codeBox.selectionStart;
-    codeBox.value = codeBox.value.slice(0, s) + '  ' + codeBox.value.slice(codeBox.selectionEnd);
-    codeBox.selectionStart = codeBox.selectionEnd = s + 2;
-    updateCodeStats();
-  } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
-    e.preventDefault();
-    document.getElementById('save-sc-btn').click();
-  }
-});
-
-// Event Listeners
-document.getElementById('login-btn').onclick = async () => {
-  adminKey = document.getElementById('admin-key-in').value.trim();
-  try { await loadOverview(); localStorage.setItem(storeKey, adminKey); showToast('Đăng nhập thành công'); }
-  catch (e) { document.getElementById('login-err').textContent = e.message; }
-};
-document.getElementById('admin-key-in').addEventListener('keydown', (e) => { if (e.key === 'Enter') document.getElementById('login-btn').click(); });
-document.getElementById('logout-btn').onclick = () => { localStorage.removeItem(storeKey); location.reload(); };
-document.getElementById('bot-select').onchange = (e) => { selectedBotId = e.target.value; selectedScriptId = ''; loadOverview(); };
-
-document.getElementById('toggle-token-btn').onclick = () => {
-  const el = document.getElementById('b-token');
-  el.type = el.type === 'password' ? 'text' : 'password';
-};
-document.getElementById('gen-secret-btn').onclick = () => {
-  const arr = new Uint8Array(16);
-  crypto.getRandomValues(arr);
-  document.getElementById('b-secret').value = Array.from(arr, b => b.toString(16).padStart(2, '0')).join('');
-};
-document.getElementById('copy-wh-btn').onclick = async () => {
-  await navigator.clipboard.writeText(document.getElementById('wh-url-txt').textContent);
-  showToast('Đã copy Webhook URL');
-};
-document.getElementById('copy-bank-btn').onclick = async () => {
-  await navigator.clipboard.writeText(document.getElementById('bank-url-txt').textContent);
-  showToast('Đã copy Bank Hook URL');
-};
-
-document.getElementById('new-bot-btn').onclick = () => {
-  const id = prompt('Nhập Bot ID mới (chữ thường, không dấu):');
-  if (!id) return;
-  apiReq('/api/bots', { method: 'POST', body: JSON.stringify({ id, name: 'Bot ' + id }) })
-    .then(r => { selectedBotId = r.bot.id; showToast('Đã tạo bot ' + r.bot.id); loadOverview(); })
-    .catch(e => showToast(e.message, 'err'));
-};
-
-document.getElementById('save-bot-btn').onclick = async () => {
-  const envStr = document.getElementById('b-env').value.trim() || '{}';
-  try { JSON.parse(envStr); } catch (e) { return showToast('Env JSON không hợp lệ: ' + e.message, 'err'); }
-  try {
-    await apiReq('/api/bots', {
-      method: 'POST',
-      body: JSON.stringify({
-        id: document.getElementById('b-id').value,
-        name: document.getElementById('b-name').value,
-        bot_token: document.getElementById('b-token').value,
-        secret_token: document.getElementById('b-secret').value,
-        env_json: envStr,
-        enabled: document.getElementById('b-enabled').checked
-      })
-    });
-    showToast('Đã lưu cấu hình Bot');
-    loadOverview();
-  } catch (e) { showToast(e.message, 'err'); }
-};
-
-document.getElementById('del-bot-btn').onclick = async () => {
-  if (!confirm('Xóa bot ' + selectedBotId + '?')) return;
-  try {
-    await apiReq('/api/bots/' + encodeURIComponent(selectedBotId), { method: 'DELETE' });
-    selectedBotId = 'default';
-    showToast('Đã xóa bot');
-    loadOverview();
-  } catch (e) { showToast(e.message, 'err'); }
-};
-
-document.getElementById('sync-zalo-btn').onclick = async () => {
-  const out = document.getElementById('sync-out');
-  out.classList.remove('hidden');
-  out.textContent = 'Đang gọi getMe & setWebhook lên Zalo...';
-  try {
-    const r = await apiReq('/api/bots/' + encodeURIComponent(selectedBotId) + '/zalo-sync', { method: 'POST' });
-    out.textContent = JSON.stringify(r, null, 2);
-    showToast(r.ok ? 'Đồng bộ Zalo thành công!' : 'Đồng bộ có lỗi, xem chi tiết bên dưới', r.ok ? 'ok' : 'warn');
-    loadOverview();
-  } catch (e) { out.textContent = e.message; showToast(e.message, 'err'); }
-};
-
-document.getElementById('new-sc-btn').onclick = () => {
-  document.getElementById('s-id').value = 'script-' + Date.now().toString().slice(-4);
-  document.getElementById('s-title').value = 'Kịch bản mới';
-  document.getElementById('s-desc').value = '';
-  document.getElementById('s-code').value = 'return reply("Xin chào từ kịch bản mới!");';
-  savedCodeSnapshot = '';
-  updateCodeStats();
-};
-
-document.getElementById('save-sc-btn').onclick = async () => {
-  try {
-    const r = await apiReq('/api/scripts', {
-      method: 'POST',
-      body: JSON.stringify({
-        id: document.getElementById('s-id').value,
-        bot_id: selectedBotId,
-        title: document.getElementById('s-title').value,
-        description: document.getElementById('s-desc').value,
-        code: document.getElementById('s-code').value
-      })
-    });
-    selectedScriptId = r.script.id;
-    savedCodeSnapshot = r.script.code;
-    updateCodeStats();
-    showToast('Đã lưu ' + r.script.id + ' (v' + r.script.version + ')');
-    loadOverview();
-  } catch (e) { showToast(e.message, 'err'); }
-};
-
-document.getElementById('activate-sc-btn').onclick = async () => {
-  try {
-    await apiReq('/api/bots/' + encodeURIComponent(selectedBotId) + '/activate', { method: 'POST', body: JSON.stringify({ scriptId: selectedScriptId }) });
-    showToast('Đã kích hoạt kịch bản: ' + selectedScriptId);
-    loadOverview();
-  } catch (e) { showToast(e.message, 'err'); }
-};
-
-document.getElementById('del-sc-btn').onclick = async () => {
-  if (!confirm('Xóa kịch bản ' + selectedScriptId + '?')) return;
-  try {
-    await apiReq('/api/scripts/' + encodeURIComponent(selectedScriptId), { method: 'DELETE' });
-    selectedScriptId = '';
-    showToast('Đã xóa kịch bản');
-    loadOverview();
-  } catch (e) { showToast(e.message, 'err'); }
-};
-
-document.getElementById('t-event').onchange = (e) => {
-  const isMoney = e.target.value === 'MONEY_RECEIVED';
-  document.getElementById('t-amount').classList.toggle('hidden', !isMoney);
-  document.getElementById('t-order').classList.toggle('hidden', !isMoney);
-};
-
-document.getElementById('test-btn').onclick = async () => {
-  document.getElementById('test-out').textContent = 'Đang chạy VM Sandbox...';
-  const evName = document.getElementById('t-event').value;
-  try {
-    const r = await apiReq('/api/bots/' + encodeURIComponent(selectedBotId) + '/test', {
+  $('test-btn').onclick = function () {
+    $('test-out').textContent = 'Đang chạy VM Sandbox...';
+    $('test-meta').textContent = '';
+    var evName = $('t-event').value;
+    var btn = $('test-btn');
+    btn.disabled = true;
+    apiReq('/api/bots/' + encodeURIComponent(selectedBotId) + '/test', {
       method: 'POST',
       body: JSON.stringify({
         eventName: evName,
-        chatType: document.getElementById('t-chattype').value,
-        senderId: document.getElementById('t-sender').value,
-        chatId: document.getElementById('t-chat').value,
-        text: document.getElementById('t-text').value,
+        chatType: $('t-chattype').value,
+        senderId: $('t-sender').value,
+        chatId: $('t-chat').value,
+        text: $('t-text').value,
         money: evName === 'MONEY_RECEIVED' ? {
           txId: 'sim-tx-' + Date.now(),
-          amount: parseInt(document.getElementById('t-amount').value || '50000', 10),
-          orderCode: document.getElementById('t-order').value,
-          packageName: 'com.vc.mb',
+          amount: parseInt($('t-amount').value || '50000', 10),
+          orderCode: $('t-order').value,
+          packageName: 'com.mbmobile',
           timestamp: String(Date.now())
         } : null,
-        dryRun: document.getElementById('t-dry').checked,
-        codeOverride: document.getElementById('s-code').value,
-        scriptId: document.getElementById('s-id').value
+        dryRun: $('t-dry').checked,
+        codeOverride: $('s-code').value,
+        scriptId: $('s-id').value.trim() || 'test-script'
       })
+    }).then(function (r) {
+      $('test-meta').textContent = (r.ok ? 'OK' : 'ERROR') + ' • ' + (r.durationMs || 0) + ' ms • ' + (r.apiCallCount || 0) + ' API calls';
+      $('test-out').textContent = JSON.stringify(r, null, 2);
+      loadKv();
+    }).catch(function (e) {
+      $('test-out').textContent = e.message;
+    }).finally(function () {
+      btn.disabled = false;
     });
-    document.getElementById('test-out').textContent = JSON.stringify(r, null, 2);
-    loadKv();
-  } catch (e) { document.getElementById('test-out').textContent = e.message; }
-};
+  };
 
-document.getElementById('bk-send-btn').onclick = async () => {
-  const out = document.getElementById('bk-out');
-  out.textContent = 'Đang gửi Bank Hook...';
-  const endpoint = selectedBotId === 'default' ? '/api/money-received' : '/api/money-received/' + encodeURIComponent(selectedBotId);
-  const txId = document.getElementById('bk-txid').value.trim() || ('sim-tx-' + Date.now());
-  try {
-    const resp = await fetch(endpoint, {
+  /* Bank Hook Tester */
+  $('bk-send-btn').onclick = function () {
+    var out = $('bk-out');
+    out.textContent = 'Đang gửi Bank Hook...';
+    var endpoint = selectedBotId === 'default' ? '/api/money-received' : ('/api/money-received/' + encodeURIComponent(selectedBotId));
+    var txId = $('bk-txid').value.trim() || ('sim-tx-' + Date.now());
+    var secret = $('bk-secret').value.trim() || savedBotSecret;
+    fetch(endpoint, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
-        'x-webhook-secret': document.getElementById('b-secret').value
+        'x-webhook-secret': secret
       },
       body: JSON.stringify({
-        txId,
-        packageName: document.getElementById('bk-pkg').value,
-        title: document.getElementById('bk-title').value,
-        content: document.getElementById('bk-content').value,
+        txId: txId,
+        packageName: $('bk-pkg').value.trim(),
+        title: $('bk-title').value.trim(),
+        content: $('bk-content').value.trim(),
         timestamp: String(Date.now()),
         parsed: {
-          amount: parseInt(document.getElementById('bk-amount').value || '0', 10),
-          orderCode: document.getElementById('bk-order').value
+          amount: parseInt($('bk-amount').value || '0', 10),
+          orderCode: $('bk-order').value.trim()
         }
       })
+    }).then(function (resp) {
+      return resp.text().then(function (raw) {
+        var parsed = raw;
+        try { parsed = JSON.stringify(JSON.parse(raw), null, 2); } catch (e) {}
+        out.textContent = 'HTTP ' + resp.status + '\n' + parsed;
+        showToast(resp.ok ? 'Đã bắn Bank Hook (HTTP ' + resp.status + ')' : ('Lỗi HTTP ' + resp.status), resp.ok ? 'ok' : 'err');
+        loadLogsOnly();
+        if ($('kv-scope').value === '__bank__') loadKv();
+      });
+    }).catch(function (e) {
+      out.textContent = e.message;
+      showToast(e.message, 'err');
     });
-    out.textContent = 'HTTP ' + resp.status + '\\n' + JSON.stringify(await resp.json(), null, 2);
-    loadOverview();
-  } catch (e) { out.textContent = e.message; }
-};
+  };
 
-document.getElementById('kv-scope').onchange = loadKv;
-document.getElementById('refresh-kv-btn').onclick = loadKv;
-document.getElementById('refresh-btn').onclick = loadOverview;
-document.getElementById('log-filter').onchange = renderLogs;
-document.getElementById('log-search').oninput = renderLogs;
-document.getElementById('auto-refresh-logs').onchange = (e) => {
-  clearInterval(autoRefreshTimer);
-  if (e.target.checked) autoRefreshTimer = setInterval(() => loadOverview().catch(() => {}), 5000);
-};
+  /* KV & Logs */
+  $('kv-scope').onchange = loadKv;
+  $('kv-search').oninput = renderKvList;
+  $('refresh-kv-btn').onclick = loadKv;
+  $('refresh-btn').onclick = loadLogsOnly;
+  $('log-filter').onchange = renderLogs;
+  $('log-search').oninput = renderLogs;
+  $('auto-refresh-logs').onchange = function (e) {
+    clearInterval(autoRefreshTimer);
+    autoRefreshTimer = null;
+    if (e.target.checked) {
+      autoRefreshTimer = setInterval(loadLogsOnly, 5000);
+      showToast('Đã bật tự làm mới logs mỗi 5s (không ghi đè editor)', 'info');
+    }
+  };
 
-document.getElementById('backup-btn').onclick = async () => {
-  const r = await apiReq('/api/backup');
-  const blob = new Blob([JSON.stringify(r.data, null, 2)], { type: 'application/json' });
-  const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = 'bot-manager-backup.json'; a.click();
-  showToast('Đã xuất Backup JSON');
-};
-document.getElementById('restore-btn').onclick = async () => {
-  const txt = prompt('Dán nội dung JSON backup vào đây:');
-  if (!txt) return;
-  try {
-    await apiReq('/api/restore', { method: 'POST', body: txt });
-    showToast('Đã Restore thành công');
-    loadOverview();
-  } catch (e) { showToast(e.message, 'err'); }
-};
+  /* Backup & Restore Modal */
+  $('backup-btn').onclick = function () {
+    apiReq('/api/backup').then(function (r) {
+      var blob = new Blob([JSON.stringify(r.data, null, 2)], { type: 'application/json' });
+      var url = URL.createObjectURL(blob);
+      var a = document.createElement('a');
+      a.href = url;
+      a.download = 'zalo-bot-backup-' + new Date().toISOString().slice(0, 10) + '.json';
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      setTimeout(function () { URL.revokeObjectURL(url); }, 1000);
+      showToast('Đã xuất file Backup JSON', 'ok');
+    }).catch(function (e) { showToast(e.message, 'err'); });
+  };
 
-if (adminKey) loadOverview().catch(() => {});
+  function closeRestoreModal() { $('modal-restore').classList.add('hidden'); }
+  function previewRestoreJson() {
+    var txt = $('rs-text').value.trim();
+    $('rs-err').textContent = '';
+    $('rs-preview').textContent = '';
+    if (!txt) return;
+    try {
+      var obj = JSON.parse(txt);
+      var data = obj.data || obj;
+      if (!Array.isArray(data.bots) || !Array.isArray(data.scripts)) throw new Error('Thiếu mảng bots hoặc scripts');
+      $('rs-preview').textContent = 'Hợp lệ: ' + data.bots.length + ' bot • ' + data.scripts.length + ' script • ' + ((data.kv_store && data.kv_store.length) || 0) + ' KV • ' + ((data.execution_logs && data.execution_logs.length) || 0) + ' logs';
+    } catch (e) {
+      $('rs-err').textContent = 'JSON lỗi: ' + e.message;
+    }
+  }
+  $('restore-btn').onclick = function () {
+    $('rs-file').value = '';
+    $('rs-text').value = '';
+    $('rs-preview').textContent = '';
+    $('rs-err').textContent = '';
+    $('modal-restore').classList.remove('hidden');
+  };
+  $('rs-file').onchange = function (e) {
+    var f = e.target.files && e.target.files[0];
+    if (!f) return;
+    var reader = new FileReader();
+    reader.onload = function () {
+      $('rs-text').value = String(reader.result || '');
+      previewRestoreJson();
+    };
+    reader.readAsText(f);
+  };
+  $('rs-text').oninput = previewRestoreJson;
+  $('rs-close').onclick = closeRestoreModal;
+  $('rs-cancel').onclick = closeRestoreModal;
+  $('modal-restore').onclick = function (e) { if (e.target === $('modal-restore')) closeRestoreModal(); };
+  $('rs-confirm').onclick = function () {
+    var txt = $('rs-text').value.trim();
+    if (!txt) { $('rs-err').textContent = 'Chưa có dữ liệu JSON'; return; }
+    try { JSON.parse(txt); } catch (e) { $('rs-err').textContent = 'JSON không hợp lệ: ' + e.message; return; }
+    apiReq('/api/restore', { method: 'POST', body: txt })
+      .then(function () {
+        closeRestoreModal();
+        selectedScriptId = '';
+        showToast('Restore dữ liệu thành công', 'ok');
+        loadOverview(false);
+      })
+      .catch(function (e) { $('rs-err').textContent = e.message; });
+  };
+
+  /* Init */
+  if (adminKey) loadOverview(false).catch(function () {});
+})();
 </script>
 </body>
 </html>`;
